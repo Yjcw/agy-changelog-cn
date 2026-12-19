@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-changelog-cn",
+  "displayName": "Antigravity 中文更新日志",
+  "version": "1.5.0",
+  "description": "双形态独立更新日志与守护插件：优先拉取 Google 官网简体中文词典，内置「官方锚点 + 领域加权」核心变化摘要引擎（醒目高亮、明细默认折叠），更新或新模型上线时自动弹出 60Hz+ 跟手无边框轻提示，集成代理补丁深度体检一键修复与原生侧边栏面板。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开应用内中文更新日志面板",
+    "查看 Antigravity 最新模型发布动态",
+    "检查本机代理补丁状态与官网最新版本"
+  ]
+}

@@ -1,0 +1,19 @@
+# Runtime & local state files
+state.json
+settings.json
+docs-cache.json
+zh-cache.json
+official-zh-releases.json
+theme-snapshot.json
+latest-popup.json
+popup.lock
+*.log
+*.tmp
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+node_modules/
