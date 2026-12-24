@@ -35,7 +35,7 @@ if ((Test-Path -LiteralPath $pluginDir) -and (-not $Force)) {
 }
 
 New-Item -ItemType Directory -Path $pluginDir -Force | Out-Null
-$copyItems = @('plugin.json', 'hooks.json', 'mcp_config.json', 'README.md', 'assets', 'scripts', 'skills')
+$copyItems = @('plugin.json', 'hooks.json', 'mcp_config.json', 'README.md', 'CHANGELOG.md', 'assets', 'scripts', 'skills')
 foreach ($item in $copyItems) {
     $srcPath = Join-Path $repoRoot $item
     if (-not (Test-Path -LiteralPath $srcPath)) {

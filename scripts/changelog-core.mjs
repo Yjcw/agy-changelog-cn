@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +18,15 @@ export const PENDING_DOC_COOLDOWN_MS = 30 * 60 * 1000;
 export const NETWORK_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 export const MODEL_CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000;
 export const MAX_PENDING_ATTEMPTS = 12;
+export const MAX_STATE_EVENTS = 50;
+
+export const SURFACE_LABELS = {
+  hub: '桌面端 App',
+  cli: 'CLI',
+  ide: 'IDE',
+  sdk: 'SDK',
+  models: '新模型',
+};
 
 export function getStateDir() {
   if (process.env.AGY_CHANGELOG_STATE_DIR) {
@@ -62,35 +72,183 @@ export function getOfficialZhBundlePath() {
   return path.join(getStateDir(), 'official-zh-releases.json');
 }
 
-function cleanOfficialHtml(raw) {
+export function getThemeSnapshotPath() {
+  return path.join(getStateDir(), 'theme-snapshot.json');
+}
+
+function sleepSync(ms) {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    const view = new Int32Array(sab);
+    Atomics.wait(view, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // spin fallback
+    }
+  }
+}
+
+export function writeFileAtomic(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const rand = Math.random().toString(36).slice(2, 8);
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${rand}.tmp`;
+  fs.writeFileSync(tmp, content, 'utf8');
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err?.code;
+      if (
+        (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') &&
+        attempt < 5
+      ) {
+        sleepSync(20 * (attempt + 1));
+        continue;
+      }
+      break;
+    }
+  }
+
+  try {
+    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+  } catch {
+    // ignore cleanup failure
+  }
+  throw lastErr;
+}
+
+export function writeJsonAtomic(filePath, data, { indent = 2 } = {}) {
+  const body =
+    indent > 0 ? JSON.stringify(data, null, indent) + '\n' : JSON.stringify(data);
+  writeFileAtomic(filePath, body);
+}
+
+function execFileAsync(bin, args, opts = {}) {
+  const { input, timeout = 8000, maxBuffer = 16 * 1024 * 1024, env } = opts;
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      bin,
+      args,
+      {
+        encoding: 'utf8',
+        maxBuffer,
+        timeout,
+        windowsHide: true,
+        env: env || process.env,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          err.stdout = stdout;
+          err.stderr = stderr;
+          reject(err);
+          return;
+        }
+        resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+      },
+    );
+    if (input !== undefined && input !== null) {
+      try {
+        child.stdin?.end(String(input), 'utf8');
+      } catch {
+        // ignore stdin close errors
+      }
+    } else {
+      try {
+        child.stdin?.end();
+      } catch {
+        // ignore
+      }
+    }
+  });
+}
+
+const NAMED_HTML_ENTITIES = {
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  mdash: '—',
+  ndash: '–',
+  hellip: '…',
+  lsquo: '‘',
+  rsquo: '’',
+  ldquo: '“',
+  rdquo: '”',
+  bull: '•',
+  copy: '©',
+  reg: '®',
+  trade: '™',
+  times: '×',
+  rarr: '→',
+  larr: '←',
+  middot: '·',
+};
+
+function isSafeDecodedCodePoint(cp) {
+  if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return false;
+  if (cp >= 0xd800 && cp <= 0xdfff) return false;
+  if (cp < 0x20 && cp !== 0x09 && cp !== 0x0a && cp !== 0x0d) return false;
+  if (cp === 0x7f) return false;
+  return true;
+}
+
+function decodeHtmlEntities(text) {
+  return String(text || '')
+    .replace(/&#x([0-9a-fA-F]+);/gi, (m, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      if (!isSafeDecodedCodePoint(cp)) return '';
+      try {
+        return String.fromCodePoint(cp);
+      } catch {
+        return m;
+      }
+    })
+    .replace(/&#(\d+);/g, (m, dec) => {
+      const cp = Number.parseInt(dec, 10);
+      if (!isSafeDecodedCodePoint(cp)) return '';
+      try {
+        return String.fromCodePoint(cp);
+      } catch {
+        return m;
+      }
+    })
+    .replace(/&([a-zA-Z]+);/g, (m, name) => {
+      const lower = name.toLowerCase();
+      if (lower === 'amp') return m; // decode &amp; last to avoid double-unescaping
+      return Object.prototype.hasOwnProperty.call(NAMED_HTML_ENTITIES, lower)
+        ? NAMED_HTML_ENTITIES[lower]
+        : m;
+    })
+    .replace(/&amp;/g, '&');
+}
+
+export function cleanOfficialHtml(raw) {
   if (!raw) return '';
-  return String(raw)
+  const stripped = String(raw)
     .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, '`$1`')
     .replace(/<(?:strong|b)[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, '$1')
     .replace(/<a[^>]*>([\s\S]*?)<\/a>/gi, '$1')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/p>\s*<p[^>]*>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
+    .replace(/<[^>]+>/g, '');
+  return decodeHtmlEntities(stripped)
     .replace(/\s+([，。、：；！？）】])/g, '$1')
     .trim();
 }
 
-let memoryOfficialZh = { chunk: '', releases: null, checkedAt: 0 };
+let memoryOfficialZh = { chunk: '', releases: null, checkedAt: 0, fetchedAt: '' };
+let officialZhInFlight = null;
 const OFFICIAL_ZH_CHECK_TTL_MS = 10 * 60 * 1000;
 
-// Pure static parser for Vite JSON.parse('...') / JSON.parse(`...`) data modules — zero eval/vm execution!
-export function parseViteJsonModule(jsSource) {
-  const src = String(jsSource || '');
-  const marker = 'JSON.parse(';
-  const idx = src.indexOf(marker);
-  if (idx < 0) return null;
-  let i = idx + marker.length;
+function extractJsStringLiteralAt(src, startIdx) {
+  let i = startIdx;
   while (i < src.length && /\s/.test(src[i])) i++;
   const quote = src[i];
   if (quote !== "'" && quote !== '"' && quote !== '`') return null;
@@ -100,7 +258,7 @@ export function parseViteJsonModule(jsSource) {
   while (i < src.length) {
     const ch = src[i];
     if (ch === quote) {
-      return JSON.parse(decoded);
+      return { value: decoded, endIdx: i + 1 };
     }
     if (ch === '\\') {
       i++;
@@ -114,10 +272,21 @@ export function parseViteJsonModule(jsSource) {
       else if (esc === 'v') decoded += '\v';
       else if (esc === '0') decoded += '\0';
       else if (esc === 'u') {
-        const hex = src.slice(i + 1, i + 5);
-        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
-        decoded += String.fromCharCode(Number.parseInt(hex, 16));
-        i += 4;
+        if (src[i + 1] === '{') {
+          const close = src.indexOf('}', i + 2);
+          if (close < 0) return null;
+          const hex = src.slice(i + 2, close);
+          if (!/^[0-9a-fA-F]{1,6}$/.test(hex)) return null;
+          const cp = Number.parseInt(hex, 16);
+          if (cp > 0x10ffff) return null;
+          decoded += String.fromCodePoint(cp);
+          i = close;
+        } else {
+          const hex = src.slice(i + 1, i + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+          decoded += String.fromCharCode(Number.parseInt(hex, 16));
+          i += 4;
+        }
       } else if (esc === 'x') {
         const hex = src.slice(i + 1, i + 3);
         if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
@@ -135,6 +304,53 @@ export function parseViteJsonModule(jsSource) {
   return null;
 }
 
+function scoreParsedReleasesCandidate(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return -1;
+  const target =
+    obj.releases && typeof obj.releases === 'object' && !Array.isArray(obj.releases)
+      ? obj.releases
+      : obj;
+  const keys = Object.keys(target);
+  if (keys.length === 0) return 0;
+  let releaseKeyHits = 0;
+  for (const k of keys) {
+    if (/^(?:hub|cli|ide|sdk|models)\//i.test(k)) releaseKeyHits++;
+  }
+  return releaseKeyHits * 1000 + keys.length;
+}
+
+// Pure static parser for Vite JSON.parse('...') / JSON.parse(`...`) data modules — zero eval/vm execution!
+// Tolerates multiple JSON.parse(...) occurrences and picks the best releases dictionary candidate.
+export function parseViteJsonModule(jsSource) {
+  const src = String(jsSource || '');
+  const marker = 'JSON.parse(';
+  let searchFrom = 0;
+  let best = null;
+  let bestScore = -1;
+
+  while (searchFrom < src.length) {
+    const idx = src.indexOf(marker, searchFrom);
+    if (idx < 0) break;
+    searchFrom = idx + marker.length;
+
+    const extracted = extractJsStringLiteralAt(src, searchFrom);
+    if (!extracted) continue;
+    searchFrom = extracted.endIdx;
+
+    try {
+      const parsed = JSON.parse(extracted.value);
+      const score = scoreParsedReleasesCandidate(parsed);
+      if (score > bestScore) {
+        bestScore = score;
+        best = parsed;
+      }
+    } catch {
+      // ignore invalid/non-JSON fragment and continue scanning
+    }
+  }
+  return best;
+}
+
 function readOfficialZhDiskCache() {
   try {
     const file = getOfficialZhBundlePath();
@@ -147,118 +363,158 @@ function readOfficialZhDiskCache() {
   return null;
 }
 
-export function fetchOfficialZhReleasesBundle(
+export function getOfficialZhStatus() {
+  if (memoryOfficialZh.chunk) {
+    return {
+      chunk: memoryOfficialZh.chunk,
+      fetchedAt: memoryOfficialZh.fetchedAt || null,
+    };
+  }
+  const disk = readOfficialZhDiskCache();
+  return {
+    chunk: disk?.chunk || null,
+    fetchedAt: disk?.fetchedAt || null,
+  };
+}
+
+export async function fetchOfficialZhReleasesBundle(
   exePath = '',
-  { forceRefresh = false } = {},
+  { forceRefresh = false, skipNetwork = false } = {},
 ) {
   const now = Date.now();
   if (
     !forceRefresh &&
     memoryOfficialZh.releases &&
-    now - memoryOfficialZh.checkedAt < OFFICIAL_ZH_CHECK_TTL_MS
+    (skipNetwork || now - memoryOfficialZh.checkedAt < OFFICIAL_ZH_CHECK_TTL_MS)
   ) {
     return memoryOfficialZh.releases;
   }
 
   const disk = readOfficialZhDiskCache();
-
-  try {
-    // 1. Discover current Vite chunk hashes dynamically from official changelog HTML -> bootstrap -> runtime
-    const page = fetchText(CHANGELOG_WEB_BASE, exePath, { timeoutSec: 10 });
-    if (!page.ok) {
-      return disk?.releases || memoryOfficialZh.releases || null;
-    }
-    const bootMatch = page.text.match(
-      /\/_astro\/SharedHeadBootstrap[^"'\\\s]+\.js/,
-    );
-    if (!bootMatch) {
-      return disk?.releases || memoryOfficialZh.releases || null;
-    }
-
-    const boot = fetchText(`${SITE_ORIGIN}${bootMatch[0]}`, exePath, {
-      timeoutSec: 10,
-    });
-    if (!boot.ok) {
-      return disk?.releases || memoryOfficialZh.releases || null;
-    }
-    const rtMatch = boot.text.match(/\.\/(runtime\.[A-Za-z0-9_-]+\.js)/);
-    if (!rtMatch) {
-      return disk?.releases || memoryOfficialZh.releases || null;
-    }
-
-    const rt = fetchText(`${SITE_ORIGIN}/_astro/${rtMatch[1]}`, exePath, {
-      timeoutSec: 10,
-    });
-    if (!rt.ok) {
-      return disk?.releases || memoryOfficialZh.releases || null;
-    }
-    const zhMatch = rt.text.match(
-      /locales\/zh-CN\/releases\.json[^\n]{0,120}?\.\/(releases\.[A-Za-z0-9_-]+\.js)/,
-    );
-    if (!zhMatch) {
-      return disk?.releases || memoryOfficialZh.releases || null;
-    }
-
-    const chunkName = zhMatch[1];
-    // Chunk hash unchanged -> zero-download cache hit!
-    if (disk && disk.chunk === chunkName && disk.releases) {
+  if (skipNetwork) {
+    if (disk?.releases) {
       memoryOfficialZh = {
-        chunk: chunkName,
+        chunk: disk.chunk || '',
         releases: disk.releases,
         checkedAt: now,
+        fetchedAt: disk.fetchedAt || '',
       };
       return disk.releases;
     }
-
-    // Download the official Google zh-CN releases dictionary (compressed ~500 KB)
-    const bundleRes = fetchText(`${SITE_ORIGIN}/_astro/${chunkName}`, exePath, {
-      timeoutSec: 20,
-    });
-    if (!bundleRes.ok) {
-      return disk?.releases || memoryOfficialZh.releases || null;
-    }
-
-    // Parse the Vite JSON.parse('...') data module statically without vm/eval
-    const parsedBundle = parseViteJsonModule(bundleRes.text);
-    const releasesMap =
-      parsedBundle && typeof parsedBundle === 'object'
-        ? parsedBundle.releases && typeof parsedBundle.releases === 'object'
-          ? parsedBundle.releases
-          : parsedBundle
-        : null;
-    if (!releasesMap || typeof releasesMap !== 'object') {
-      return disk?.releases || memoryOfficialZh.releases || null;
-    }
-
-    // Persist on disk keyed by Vite chunk hash
-    try {
-      const dir = getStateDir();
-      fs.mkdirSync(dir, { recursive: true });
-      const file = getOfficialZhBundlePath();
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(
-        tmp,
-        JSON.stringify({
-          chunk: chunkName,
-          fetchedAt: new Date().toISOString(),
-          releases: releasesMap,
-        }),
-        'utf8',
-      );
-      fs.renameSync(tmp, file);
-    } catch {
-      // ignore cache write failure
-    }
-
-    memoryOfficialZh = {
-      chunk: chunkName,
-      releases: releasesMap,
-      checkedAt: now,
-    };
-    return releasesMap;
-  } catch {
-    return disk?.releases || memoryOfficialZh.releases || null;
+    return memoryOfficialZh.releases || null;
   }
+
+  // Process-wide in-flight deduplication so concurrent surface translations share one bundle fetch
+  if (!forceRefresh && officialZhInFlight) {
+    return officialZhInFlight;
+  }
+
+  const runFetch = (async () => {
+    try {
+      // 1. Discover current Vite chunk hashes dynamically from official changelog HTML -> bootstrap -> runtime
+      const page = await fetchText(CHANGELOG_WEB_BASE, exePath, {
+        timeoutSec: 10,
+        forceResetProxy: forceRefresh,
+      });
+      if (!page.ok) {
+        return disk?.releases || memoryOfficialZh.releases || null;
+      }
+      const bootMatch = page.text.match(
+        /\/_astro\/SharedHeadBootstrap[^"'\\\s]+\.js/,
+      );
+      if (!bootMatch) {
+        return disk?.releases || memoryOfficialZh.releases || null;
+      }
+
+      const boot = await fetchText(`${SITE_ORIGIN}${bootMatch[0]}`, exePath, {
+        timeoutSec: 10,
+      });
+      if (!boot.ok) {
+        return disk?.releases || memoryOfficialZh.releases || null;
+      }
+      const rtMatch = boot.text.match(/\.\/(runtime\.[A-Za-z0-9_-]+\.js)/);
+      if (!rtMatch) {
+        return disk?.releases || memoryOfficialZh.releases || null;
+      }
+
+      const rt = await fetchText(`${SITE_ORIGIN}/_astro/${rtMatch[1]}`, exePath, {
+        timeoutSec: 10,
+      });
+      if (!rt.ok) {
+        return disk?.releases || memoryOfficialZh.releases || null;
+      }
+      const zhMatch = rt.text.match(
+        /locales\/zh-CN\/releases\.json[^\n]{0,120}?\.\/(releases\.[A-Za-z0-9_-]+\.js)/,
+      );
+      if (!zhMatch) {
+        return disk?.releases || memoryOfficialZh.releases || null;
+      }
+
+      const chunkName = zhMatch[1];
+      // Chunk hash unchanged -> zero-download cache hit!
+      if (!forceRefresh && disk && disk.chunk === chunkName && disk.releases) {
+        memoryOfficialZh = {
+          chunk: chunkName,
+          releases: disk.releases,
+          checkedAt: Date.now(),
+          fetchedAt: disk.fetchedAt || '',
+        };
+        return disk.releases;
+      }
+
+      // Download the official Google zh-CN releases dictionary (compressed ~500 KB)
+      const bundleRes = await fetchText(`${SITE_ORIGIN}/_astro/${chunkName}`, exePath, {
+        timeoutSec: 20,
+      });
+      if (!bundleRes.ok) {
+        return disk?.releases || memoryOfficialZh.releases || null;
+      }
+
+      // Parse the Vite JSON.parse('...') data module statically without vm/eval
+      const parsedBundle = parseViteJsonModule(bundleRes.text);
+      const releasesMap =
+        parsedBundle && typeof parsedBundle === 'object'
+          ? parsedBundle.releases && typeof parsedBundle.releases === 'object'
+            ? parsedBundle.releases
+            : parsedBundle
+          : null;
+      if (!releasesMap || typeof releasesMap !== 'object') {
+        return disk?.releases || memoryOfficialZh.releases || null;
+      }
+
+      const fetchedAt = new Date().toISOString();
+      // Persist on disk keyed by Vite chunk hash
+      try {
+        writeJsonAtomic(
+          getOfficialZhBundlePath(),
+          {
+            chunk: chunkName,
+            fetchedAt,
+            releases: releasesMap,
+          },
+          { indent: 0 },
+        );
+      } catch {
+        // ignore cache write failure
+      }
+
+      memoryOfficialZh = {
+        chunk: chunkName,
+        releases: releasesMap,
+        checkedAt: Date.now(),
+        fetchedAt,
+      };
+      return releasesMap;
+    } catch {
+      return disk?.releases || memoryOfficialZh.releases || null;
+    }
+  })();
+
+  const tracked = runFetch.finally(() => {
+    if (officialZhInFlight === tracked) officialZhInFlight = null;
+  });
+  officialZhInFlight = tracked;
+  return tracked;
 }
 
 export function readZhCache() {
@@ -273,12 +529,7 @@ export function readZhCache() {
 
 export function writeZhCache(cache) {
   try {
-    const dir = getStateDir();
-    fs.mkdirSync(dir, { recursive: true });
-    const file = getZhCachePath();
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(cache, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, file);
+    writeJsonAtomic(getZhCachePath(), cache, { indent: 2 });
   } catch {
     // ignore cache write failures
   }
@@ -288,26 +539,61 @@ export function readState() {
   const file = getStateFilePath();
   try {
     if (!fs.existsSync(file)) return {};
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
   }
 }
 
 export function writeState(state) {
-  const dir = getStateDir();
-  fs.mkdirSync(dir, { recursive: true });
-  const file = getStateFilePath();
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmp, file);
+  writeJsonAtomic(getStateFilePath(), state, { indent: 2 });
+}
+
+export function appendStateEvent(state = {}, event = {}) {
+  const prev = Array.isArray(state?.events) ? state.events : [];
+  const entry = {
+    at: event.at || new Date().toISOString(),
+    type: String(event.type || 'info'),
+    summary: String(event.summary || '').trim(),
+  };
+  if (event.fromVersion) entry.fromVersion = String(event.fromVersion);
+  if (event.toVersion) entry.toVersion = String(event.toVersion);
+  if (event.status) entry.status = String(event.status);
+  if (Array.isArray(event.modelIds) && event.modelIds.length > 0) {
+    entry.modelIds = event.modelIds.map(String);
+  }
+  const nextEvents = [entry, ...prev].slice(0, MAX_STATE_EVENTS);
+  return {
+    ...(state && typeof state === 'object' ? state : {}),
+    events: nextEvents,
+  };
+}
+
+export function recordStateEvent(event = {}) {
+  try {
+    const next = appendStateEvent(readState(), event);
+    writeState(next);
+    return next.events;
+  } catch {
+    return [];
+  }
+}
+
+export function getRecentEvents(limit = 15) {
+  const safeLimit = Math.max(1, Math.min(MAX_STATE_EVENTS, Number(limit) || 15));
+  const events = readState()?.events;
+  return Array.isArray(events) ? events.slice(0, safeLimit) : [];
 }
 
 export function sanitizeSettings(raw = {}) {
   const mode = ['zh', 'bi', 'en'].includes(raw.defaultMode)
     ? raw.defaultMode
     : DEFAULT_SETTINGS.defaultMode;
-  const rawSec = Number.parseInt(String(raw.autoCloseSeconds ?? DEFAULT_SETTINGS.autoCloseSeconds), 10);
+  const rawSec = Number.parseInt(
+    String(raw.autoCloseSeconds ?? DEFAULT_SETTINGS.autoCloseSeconds),
+    10,
+  );
   const autoCloseSeconds = Number.isFinite(rawSec)
     ? Math.max(0, Math.min(300, rawSec))
     : DEFAULT_SETTINGS.autoCloseSeconds;
@@ -342,12 +628,7 @@ export function readSettings() {
 
 export function writeSettings(patch = {}) {
   const merged = sanitizeSettings({ ...readSettings(), ...patch });
-  const dir = getStateDir();
-  fs.mkdirSync(dir, { recursive: true });
-  const file = getSettingsPath();
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(merged, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmp, file);
+  writeJsonAtomic(getSettingsPath(), merged, { indent: 2 });
   return merged;
 }
 
@@ -365,18 +646,75 @@ export function readDocsCache() {
 export function writeDocsCache(patch = {}) {
   try {
     const next = { ...readDocsCache(), ...patch };
-    const dir = getStateDir();
-    fs.mkdirSync(dir, { recursive: true });
-    const file = getDocsCachePath();
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next), 'utf8');
-    fs.renameSync(tmp, file);
+    writeJsonAtomic(getDocsCachePath(), next, { indent: 0 });
   } catch {
     // ignore disk cache failures
   }
 }
 
-export function getScheduledTaskStatus(taskName = 'AntigravityChangelogPopup') {
+let cachedProxyCandidates = null;
+let lastSavedWorkingProxy = '';
+let preferredProxy = undefined;
+let googleTrippedUntil = 0;
+let myMemoryTrippedUntil = 0;
+
+export function resetProxyCache() {
+  cachedProxyCandidates = null;
+  preferredProxy = undefined;
+}
+
+export function getActiveProxyInfo() {
+  if (preferredProxy === null) return 'direct/env';
+  if (typeof preferredProxy === 'string' && preferredProxy) return preferredProxy;
+  const envProxy =
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.HTTP_PROXY ||
+    process.env.http_proxy ||
+    '';
+  if (envProxy) return 'direct/env';
+  const remembered = readState()?.lastWorkingProxy;
+  if (typeof remembered === 'string' && remembered) return remembered;
+  return null;
+}
+
+export function clearAllCaches() {
+  resetProxyCache();
+  lastSavedWorkingProxy = '';
+  memoryOfficialZh = { chunk: '', releases: null, checkedAt: 0, fetchedAt: '' };
+  officialZhInFlight = null;
+  googleTrippedUntil = 0;
+  myMemoryTrippedUntil = 0;
+
+  const targets = [
+    ['docs-cache.json', getDocsCachePath()],
+    ['zh-cache.json', getZhCachePath()],
+    ['official-zh-releases.json', getOfficialZhBundlePath()],
+  ];
+  const clearedFiles = [];
+  for (const [label, full] of targets) {
+    try {
+      if (fs.existsSync(full)) {
+        fs.unlinkSync(full);
+        clearedFiles.push(label);
+      }
+    } catch {
+      // ignore unlink error
+    }
+  }
+  recordStateEvent({
+    type: 'cache_clear',
+    summary:
+      clearedFiles.length > 0
+        ? `已清理缓存并重置代理探测（${clearedFiles.join(', ')}）`
+        : '已重置内存缓存与代理探测状态',
+  });
+  return { clearedFiles };
+}
+
+export async function getScheduledTaskStatus(
+  taskName = 'AntigravityChangelogPopup',
+) {
   if (process.platform !== 'win32') {
     return { supported: false, exists: false, enabled: false, state: 'unsupported' };
   }
@@ -384,7 +722,7 @@ export function getScheduledTaskStatus(taskName = 'AntigravityChangelogPopup') {
     return { supported: true, exists: false, enabled: false, state: 'Invalid' };
   }
   try {
-    const out = execFileSync(
+    const { stdout } = await execFileAsync(
       'powershell.exe',
       [
         '-NoProfile',
@@ -393,13 +731,11 @@ export function getScheduledTaskStatus(taskName = 'AntigravityChangelogPopup') {
         '$t = Get-ScheduledTask -TaskName $env:AGY_TASK_NAME -ErrorAction SilentlyContinue; if ($t) { [string]$t.State } else { "Missing" }',
       ],
       {
-        encoding: 'utf8',
         timeout: 4000,
-        windowsHide: true,
         env: { ...process.env, AGY_TASK_NAME: String(taskName) },
-        stdio: ['ignore', 'pipe', 'ignore'],
       },
-    ).trim();
+    );
+    const out = stdout.trim();
     if (!out || out === 'Missing') {
       return { supported: true, exists: false, enabled: false, state: 'Missing' };
     }
@@ -414,7 +750,7 @@ export function getScheduledTaskStatus(taskName = 'AntigravityChangelogPopup') {
   }
 }
 
-export function setScheduledTaskEnabled(
+export async function setScheduledTaskEnabled(
   enabled,
   taskName = 'AntigravityChangelogPopup',
 ) {
@@ -425,22 +761,17 @@ export function setScheduledTaskEnabled(
     return { ok: false, error: '无效的计划任务名称' };
   }
   try {
-    execFileSync(
+    await execFileAsync(
       'schtasks.exe',
       ['/Change', '/TN', taskName, enabled ? '/ENABLE' : '/DISABLE'],
-      {
-        encoding: 'utf8',
-        timeout: 4000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
+      { timeout: 4000 },
     );
-    return { ok: true, task: getScheduledTaskStatus(taskName) };
+    return { ok: true, task: await getScheduledTaskStatus(taskName) };
   } catch (err) {
     return {
       ok: false,
       error: String(err?.stderr || err?.message || err).trim(),
-      task: getScheduledTaskStatus(taskName),
+      task: await getScheduledTaskStatus(taskName),
     };
   }
 }
@@ -476,10 +807,18 @@ export function compareVersions(a, b) {
 }
 
 export function findLocalAntigravityExe() {
-  const candidates = [];
+  // When explicitly overridden via env var (e.g. custom install or test isolation),
+  // strictly respect that path and never silently fall back to host default paths.
   if (process.env.ANTIGRAVITY_EXE_PATH) {
-    candidates.push(process.env.ANTIGRAVITY_EXE_PATH);
+    try {
+      return fs.existsSync(process.env.ANTIGRAVITY_EXE_PATH)
+        ? process.env.ANTIGRAVITY_EXE_PATH
+        : '';
+    } catch {
+      return '';
+    }
   }
+  const candidates = [];
   if (process.platform === 'win32') {
     const localAppData =
       process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
@@ -514,43 +853,35 @@ export function getExeStat(exePath) {
   }
 }
 
-export function isAntigravityRunning() {
+export async function isAntigravityRunning() {
   if (process.platform !== 'win32') return true;
   try {
-    const out = execFileSync(
+    const { stdout } = await execFileAsync(
       'tasklist.exe',
       ['/FI', 'IMAGENAME eq Antigravity.exe', '/NH'],
-      {
-        encoding: 'utf8',
-        timeout: 3000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      },
+      { timeout: 3000 },
     );
-    return /Antigravity\.exe/i.test(out);
+    return /Antigravity\.exe/i.test(stdout);
   } catch {
     return false;
   }
 }
 
-export function readLocalAppVersion(exePath) {
+export async function readLocalAppVersion(exePath) {
   if (!exePath) return '';
   if (process.platform === 'win32') {
     try {
       const ps =
         '$v = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:AGY_TARGET_EXE); if ($v.FileVersion) { $v.FileVersion } else { $v.ProductVersion }';
-      const out = execFileSync(
+      const { stdout } = await execFileAsync(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', ps],
         {
-          encoding: 'utf8',
           timeout: 6000,
-          windowsHide: true,
           env: { ...process.env, AGY_TARGET_EXE: exePath },
-          stdio: ['ignore', 'pipe', 'ignore'],
         },
       );
-      return normalizeVersion(out);
+      return normalizeVersion(stdout);
     } catch {
       return '';
     }
@@ -593,51 +924,54 @@ function readAntigravityProxyConfig(exePath) {
   }
 }
 
-function readWindowsProxyServer() {
-  if (process.platform !== 'win32') return '';
-  try {
-    const out = execFileSync(
-      'reg.exe',
-      [
-        'query',
-        'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
-        '/v',
-        'ProxyServer',
-      ],
-      {
-        encoding: 'utf8',
-        timeout: 2500,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      },
+export function parseWindowsProxyRegistryOutput(regText) {
+  const src = String(regText || '');
+  const enableMatch = src.match(/ProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/i);
+  if (!enableMatch) return '';
+  const enabledVal = enableMatch[1].toLowerCase().startsWith('0x')
+    ? Number.parseInt(enableMatch[1], 16)
+    : Number.parseInt(enableMatch[1], 10);
+  if (enabledVal !== 1) return '';
+
+  const serverMatch = src.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+  if (!serverMatch) return '';
+  let server = serverMatch[1].trim();
+  if (!server) return '';
+  if (server.includes('=')) {
+    const pairs = Object.fromEntries(
+      server
+        .split(';')
+        .map((s) => s.trim().split('='))
+        .filter((kv) => kv.length === 2)
+        .map(([k, v]) => [k.toLowerCase(), v.trim()]),
     );
-    const m = out.match(/ProxyServer\s+REG_SZ\s+(.+)/i);
-    if (!m) return '';
-    let server = m[1].trim();
-    if (!server) return '';
-    if (server.includes('=')) {
-      const pairs = Object.fromEntries(
-        server
-          .split(';')
-          .map((s) => s.trim().split('='))
-          .filter((kv) => kv.length === 2)
-          .map(([k, v]) => [k.toLowerCase(), v.trim()]),
-      );
-      server = pairs.https || pairs.http || '';
+    server = pairs.https || pairs.http || '';
+  }
+  if (!server) return '';
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(server)
+    ? server
+    : `http://${server}`;
+}
+
+export async function readWindowsProxyServer({ queryRegistry } = {}) {
+  if (!queryRegistry && process.platform !== 'win32') return '';
+  try {
+    const regKey =
+      'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+    if (typeof queryRegistry === 'function') {
+      const out = await queryRegistry(regKey);
+      return parseWindowsProxyRegistryOutput(out);
     }
-    if (!server) return '';
-    return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(server)
-      ? server
-      : `http://${server}`;
+    const { stdout } = await execFileAsync('reg.exe', ['query', regKey], {
+      timeout: 2500,
+    });
+    return parseWindowsProxyRegistryOutput(stdout);
   } catch {
     return '';
   }
 }
 
-let cachedProxyCandidates = null;
-let lastSavedWorkingProxy = '';
-
-function getProxyCandidates(exePath = '') {
+async function getProxyCandidates(exePath = '') {
   if (cachedProxyCandidates) return cachedProxyCandidates;
   const list = [];
   // Prefer configured local proxy FIRST (avoids 5s direct-connection timeouts in Task Scheduler!)
@@ -650,7 +984,7 @@ function getProxyCandidates(exePath = '') {
   if (envProxy) list.push(null); // curl natively reads env proxy
   const agp = readAntigravityProxyConfig(exePath);
   if (agp && !list.includes(agp)) list.push(agp);
-  const win = readWindowsProxyServer();
+  const win = await readWindowsProxyServer();
   if (win && !list.includes(win)) list.push(win);
   // Fallback memory: last working proxy survives even if an update wipes config.json
   const remembered = readState()?.lastWorkingProxy;
@@ -678,15 +1012,21 @@ function rememberWorkingProxy(proxy) {
   }
 }
 
-let preferredProxy = undefined;
-
-export function fetchText(
+export async function fetchText(
   url,
   exePath = '',
-  { postForm = null, preferDirect = false, timeoutSec = 8 } = {},
+  {
+    postForm = null,
+    preferDirect = false,
+    timeoutSec = 8,
+    forceResetProxy = false,
+  } = {},
 ) {
+  if (forceResetProxy) {
+    resetProxyCache();
+  }
   const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
-  let candidates = [...getProxyCandidates(exePath)];
+  let candidates = [...(await getProxyCandidates(exePath))];
   if (preferDirect) {
     candidates = [null, ...candidates.filter((c) => c !== null)];
   } else if (preferredProxy !== undefined) {
@@ -717,13 +1057,10 @@ export function fetchText(
     }
     args.push(url);
     try {
-      const raw = execFileSync(curlBin, args, {
+      const { stdout: raw } = await execFileAsync(curlBin, args, {
         input: stdinData,
-        encoding: 'utf8',
         maxBuffer: 16 * 1024 * 1024,
         timeout: (timeoutSec + 2) * 1000,
-        windowsHide: true,
-        stdio: [postForm !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
       const markerIdx = raw.lastIndexOf('\n__AGY_HTTP_STATUS__:');
       const httpCode =
@@ -790,14 +1127,16 @@ export function parseChangelogSection(markdown, surface = 'hub') {
 
   const sectionLines = lines.slice(startIdx, endIdx);
   const releases = [];
-  const versionHeaderRe = /^###\s+\[v?(\d+\.\d+(?:\.\d+)?)\]\(([^)]*)\)/i;
+  // Supports 2/3/4-part versions, both linked ([v2.42.0.1](#...)) and unlinked (v2.42.0.1 / 2.42.0.1)
+  const versionHeaderRe =
+    /^###\s+(?:\[(?:v|version\s+)?(\d+(?:\.\d+){1,3})\]\([^)]*\)|(?:v|version\s+)?(\d+(?:\.\d+){1,3})(?:\s*(?:[-–—:(].*)?)?)\s*$/i;
 
   let current = null;
   for (const line of sectionLines) {
     const m = line.match(versionHeaderRe);
     if (m) {
       if (current) releases.push(finalizeRelease(current, spec));
-      current = { version: normalizeVersion(m[1]), lines: [] };
+      current = { version: normalizeVersion(m[1] || m[2]), lines: [] };
       continue;
     }
     if (current) current.lines.push(line);
@@ -816,8 +1155,16 @@ function finalizeRelease(raw, spec) {
   const patches = [];
   let bucket = 'summary';
 
+  const getActiveList = () => {
+    if (bucket === 'improvements') return improvements;
+    if (bucket === 'fixes') return fixes;
+    if (bucket === 'patches') return patches;
+    return null;
+  };
+
   for (const line of raw.lines) {
     const trimmed = line.trim();
+    const isIndented = /^(?:\s{2,}|\t)/.test(line);
     if (trimmed === '---') continue;
     if (trimmed === 'Latest' && !date && !headline) continue;
 
@@ -831,35 +1178,60 @@ function finalizeRelease(raw, spec) {
       cleanedLines.push(line);
       continue;
     }
-    if (!headline && /^###\s+/.test(trimmed)) {
-      headline = trimmed.replace(/^###\s+/, '').trim();
+
+    if (/^(?:\*\*|####\s+)Improvements:?(?:\*\*)?$/i.test(trimmed)) {
+      cleanedLines.push(line);
+      bucket = 'improvements';
+      continue;
+    }
+    if (/^(?:\*\*|####\s+)Fixes:?(?:\*\*)?$/i.test(trimmed)) {
+      cleanedLines.push(line);
+      bucket = 'fixes';
+      continue;
+    }
+    if (/^(?:\*\*|####\s+)Patches:?(?:\*\*)?$/i.test(trimmed)) {
+      cleanedLines.push(line);
+      bucket = 'patches';
+      continue;
+    }
+
+    if (!headline && bucket === 'summary' && /^#{3,4}\s+/.test(trimmed)) {
+      headline = trimmed.replace(/^#{3,4}\s+/, '').trim();
+      cleanedLines.push(line);
+      continue;
+    }
+
+    if (
+      !headline &&
+      bucket === 'summary' &&
+      /^\*\*[^*\r\n]+\*\*$/.test(trimmed)
+    ) {
+      headline = trimmed.slice(2, -2).trim();
       cleanedLines.push(line);
       continue;
     }
 
     cleanedLines.push(line);
 
-    if (/^\*\*Improvements:?\*\*$/i.test(trimmed)) {
-      bucket = 'improvements';
-      continue;
-    }
-    if (/^\*\*Fixes:?\*\*$/i.test(trimmed)) {
-      bucket = 'fixes';
-      continue;
-    }
-    if (/^\*\*Patches:?\*\*$/i.test(trimmed)) {
-      bucket = 'patches';
-      continue;
-    }
-
     if (/^[\*\-]\s+/.test(trimmed)) {
       const item = trimmed.replace(/^[\*\-]\s+/, '').trim();
-      if (bucket === 'improvements') improvements.push(item);
-      else if (bucket === 'fixes') fixes.push(item);
-      else if (bucket === 'patches') patches.push(item);
-      else summaryLines.push(item);
-    } else if (trimmed && bucket === 'summary') {
-      summaryLines.push(trimmed);
+      const activeList = getActiveList();
+      if (activeList) {
+        if (isIndented && activeList.length > 0) {
+          activeList[activeList.length - 1] = `${activeList[activeList.length - 1]}; ${item}`;
+        } else {
+          activeList.push(item);
+        }
+      } else {
+        summaryLines.push(item);
+      }
+    } else if (trimmed) {
+      const activeList = getActiveList();
+      if (activeList && isIndented && activeList.length > 0) {
+        activeList[activeList.length - 1] = `${activeList[activeList.length - 1]} ${trimmed}`;
+      } else if (bucket === 'summary') {
+        summaryLines.push(trimmed);
+      }
     }
   }
 
@@ -874,6 +1246,12 @@ function finalizeRelease(raw, spec) {
     url: `${CHANGELOG_WEB_BASE}?tab=${spec.tab}#${spec.anchorPrefix}${raw.version}`,
     rawMarkdown: cleanedLines.join('\n').trim(),
   };
+}
+
+export function stripReleaseForMcp(release) {
+  if (!release || typeof release !== 'object') return release;
+  const { rawMarkdown: _dropped, ...rest } = release;
+  return rest;
 }
 
 export function selectUpdatedReleases(releases, fromVersion, toVersion) {
@@ -902,16 +1280,13 @@ function polishZhTerms(text) {
     .trim();
 }
 
-// Per-process circuit breakers so a rate-limited engine never stalls subsequent chunks
-let googleTrippedUntil = 0;
-let myMemoryTrippedUntil = 0;
 const BREAKER_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_TRANSLATE_BUDGET_MS = 22000;
 
-function tryGoogleTranslateLines(lines, exePath) {
+async function tryGoogleTranslateLines(lines, exePath) {
   if (Date.now() < googleTrippedUntil) return null;
   const payload = lines.join('\n');
-  const res = fetchText(TRANSLATE_URL, exePath, {
+  const res = await fetchText(TRANSLATE_URL, exePath, {
     postForm: payload,
     timeoutSec: 5,
   });
@@ -933,18 +1308,17 @@ function tryGoogleTranslateLines(lines, exePath) {
   }
 }
 
-function tryMyMemoryRaw(text, exePath) {
+async function tryMyMemoryRaw(text, exePath) {
   if (Date.now() < myMemoryTrippedUntil) return null;
   const safe = String(text || '').trim();
   if (!safe) return '';
   if (safe.length > 460) {
-    // Split long paragraph by sentences so each request stays well under MyMemory's 500-char limit
     const parts = safe.match(/[^.!?]+[.!?]*\s*/g) || [safe.slice(0, 450)];
     const outParts = [];
     let buf = '';
     for (const part of parts) {
       if ((buf + part).length > 420 && buf) {
-        const tr = tryMyMemoryRaw(buf.trim(), exePath);
+        const tr = await tryMyMemoryRaw(buf.trim(), exePath);
         if (!tr) return null;
         outParts.push(tr);
         buf = part;
@@ -953,7 +1327,7 @@ function tryMyMemoryRaw(text, exePath) {
       }
     }
     if (buf.trim()) {
-      const tr = tryMyMemoryRaw(buf.trim().slice(0, 450), exePath);
+      const tr = await tryMyMemoryRaw(buf.trim().slice(0, 450), exePath);
       if (!tr) return null;
       outParts.push(tr);
     }
@@ -961,7 +1335,7 @@ function tryMyMemoryRaw(text, exePath) {
   }
 
   const url = `${MYMEMORY_URL}?langpair=en|zh-CN&q=${encodeURIComponent(safe)}`;
-  const res = fetchText(url, exePath, { preferDirect: true, timeoutSec: 6 });
+  const res = await fetchText(url, exePath, { preferDirect: true, timeoutSec: 6 });
   if (!res.ok) {
     if (res.status === 429) {
       myMemoryTrippedUntil = Date.now() + BREAKER_COOLDOWN_MS;
@@ -982,15 +1356,15 @@ function tryMyMemoryRaw(text, exePath) {
   }
 }
 
-function tryMyMemoryLines(lines, exePath) {
+async function tryMyMemoryLines(lines, exePath) {
   if (Date.now() < myMemoryTrippedUntil) return null;
   if (lines.length === 1) {
-    const tr = tryMyMemoryRaw(lines[0], exePath);
+    const tr = await tryMyMemoryRaw(lines[0], exePath);
     return tr ? [tr] : null;
   }
   const payload = lines.join('\n');
   if (payload.length > 440) return null;
-  const tr = tryMyMemoryRaw(payload, exePath);
+  const tr = await tryMyMemoryRaw(payload, exePath);
   if (!tr) return null;
   const outLines = tr.split(/\r?\n/);
   if (outLines.length === lines.length) {
@@ -999,7 +1373,7 @@ function tryMyMemoryLines(lines, exePath) {
   return null;
 }
 
-export function translateBatchToZh(strings, exePath = '') {
+export async function translateBatchToZh(strings, exePath = '') {
   if (!Array.isArray(strings) || strings.length === 0) return [];
   const results = strings.map((s) => String(s || '').trim());
   const deadline = Date.now() + MAX_TRANSLATE_BUDGET_MS;
@@ -1026,7 +1400,7 @@ export function translateBatchToZh(strings, exePath = '') {
   if (Date.now() >= googleTrippedUntil) {
     for (const chunk of buildChunks(1500)) {
       if (Date.now() > deadline || Date.now() < googleTrippedUntil) break;
-      const out = tryGoogleTranslateLines(chunk.lines, exePath);
+      const out = await tryGoogleTranslateLines(chunk.lines, exePath);
       if (out) {
         for (let k = 0; k < chunk.indices.length; k++) {
           if (/[\u4e00-\u9fff]/.test(out[k])) results[chunk.indices[k]] = out[k];
@@ -1035,11 +1409,11 @@ export function translateBatchToZh(strings, exePath = '') {
     }
   }
 
-  // Pass 2: MyMemory Neural MT fallback (380-char chunks, auto sentence-split for long items)
+  // Pass 2: MyMemory Neural MT fallback
   if (Date.now() < deadline && Date.now() >= myMemoryTrippedUntil) {
     for (const chunk of buildChunks(380)) {
       if (Date.now() > deadline || Date.now() < myMemoryTrippedUntil) break;
-      const out = tryMyMemoryLines(chunk.lines, exePath);
+      const out = await tryMyMemoryLines(chunk.lines, exePath);
       if (out) {
         for (let k = 0; k < chunk.indices.length; k++) {
           if (/[\u4e00-\u9fff]/.test(out[k])) results[chunk.indices[k]] = out[k];
@@ -1047,7 +1421,7 @@ export function translateBatchToZh(strings, exePath = '') {
       } else {
         for (let k = 0; k < chunk.indices.length; k++) {
           if (Date.now() > deadline || Date.now() < myMemoryTrippedUntil) break;
-          const single = tryMyMemoryRaw(chunk.lines[k], exePath);
+          const single = await tryMyMemoryRaw(chunk.lines[k], exePath);
           if (single && /[\u4e00-\u9fff]/.test(single)) {
             results[chunk.indices[k]] = single;
           }
@@ -1156,12 +1530,10 @@ function phraseMatchesItem(phrase, normItem) {
   if (!p || p.length < 2) return false;
   if (normItem.includes(p)) return true;
 
-  // Token overlap fallback for rephrased Chinese feature names (e.g., "图片捏合缩放" vs "图片...触控板捏合缩放")
   const tokens = p
     .split(/\s+/)
     .flatMap((t) => {
       if (/^[a-z0-9._/-]{3,}$/i.test(t)) return [t];
-      // Extract 2-char CJK chunks for Chinese compounds
       const cjk = t.replace(/[^\u4e00-\u9fff]/g, '');
       if (cjk.length <= 2) return cjk.length === 2 ? [cjk] : [];
       const grams = [];
@@ -1194,7 +1566,6 @@ function truncateClean(text, maxLen = 110) {
   if (lastPunc >= Math.floor(maxLen * 0.55)) {
     cut = cut.slice(0, lastPunc + 1);
   }
-  // Never leave an unclosed inline backtick or opening Chinese quote
   if ((cut.match(/`/g) || []).length % 2 === 1) {
     const idx = cut.lastIndexOf('`');
     if (idx > 12) cut = cut.slice(0, idx);
@@ -1212,7 +1583,6 @@ function splitLeadAndBody(zhText, matchedPhrase = '', kind = 'feature') {
   const raw = String(zhText || '').trim();
   if (!raw) return { lead: '', body: '' };
 
-  // 1. Explicit colon prefix (e.g. "优化了 /resume 性能：...")
   const colonIdx = raw.search(/[：:](?:\s|$|[^\d/])/);
   if (colonIdx >= 4 && colonIdx <= 26) {
     const lead = raw.slice(0, colonIdx).trim();
@@ -1220,7 +1590,6 @@ function splitLeadAndBody(zhText, matchedPhrase = '', kind = 'feature') {
     if (lead && body) return { lead, body };
   }
 
-  // 2. If matched an official headline phrase (concise & authoritative), use it directly as bold lead!
   if (
     kind !== 'fix' &&
     matchedPhrase &&
@@ -1233,7 +1602,6 @@ function splitLeadAndBody(zhText, matchedPhrase = '', kind = 'feature') {
     };
   }
 
-  // 3. Clean clause split for fixes & regular items
   const cleaned =
     kind === 'fix'
       ? raw
@@ -1256,7 +1624,6 @@ function splitLeadAndBody(zhText, matchedPhrase = '', kind = 'feature') {
     }
   }
 
-  // 4. Short single sentence -> keep whole text clean without awkward artificial split
   if (raw.length <= 42) {
     return { lead: raw.replace(/[。.]$/, ''), body: '' };
   }
@@ -1266,6 +1633,12 @@ function splitLeadAndBody(zhText, matchedPhrase = '', kind = 'feature') {
     body: truncateClean(raw, 112),
   };
 }
+
+const RE_WIN_PLATFORM =
+  /(?:Windows|PowerShell|Win32|系统托盘|反斜杠|\.exe|\.lnk|快捷方式)/i;
+const RE_BEHAVIOR_CHANGE =
+  /(?:默认改为|默认启用|默认行为|默认设置|取代|移除|不再|更改为|改为|强制执行|整合为|整合至|统一为|重命名|breaking|deprecated|now defaults to|replaced by|removed)/i;
+const RE_MCP_TAG = /(?:\bmcp\b|model context protocol|mcp app|mcp server|mcp store)/i;
 
 export function extractReleaseDigest(
   release,
@@ -1300,15 +1673,11 @@ export function extractReleaseDigest(
   const isWin = platform === 'win32';
   const reMajorVerb =
     /(?:新增|引入|推出|全新设计|重构|首次|正式|现支持|现已支持|启用了|允许|集成|支持通过)/;
-  const reBehaviorChange =
-    /(?:默认改为|默认启用|默认行为|默认设置|取代|移除|不再|更改为|改为|强制执行|整合为|整合至|统一为|重命名)/;
   const reHighDomain =
     /(?:模型|Gemini|Claude|配额|额度|MCP|插件|浏览器|自动化|定时|分支|权限|沙箱|代理|登录|OAuth|快捷键|语音|搜索|压缩|缩放|性能|提速|内存|磁盘|API|Skill|子\s*Agent)/i;
   const reMinorPolish = /(?:微调|细微|文案|间距|图标颜色|拼写|错别字)/;
   const reEnterpriseOnly =
     /(?:企业级|企业用户|企业权限|管理员|组织策略|许可名单|允许列表|OIDC|ADC|遥测|OpenTelemetry)/i;
-  const reWinPlatform =
-    /(?:Windows|PowerShell|Win32|系统托盘|反斜杠|\.exe|\.lnk|快捷方式)/i;
 
   const reFixCrash =
     /(?:崩溃|卡死|死循环|冻结|无响应|panic|栈溢出|内存溢出|OOM|无限)/i;
@@ -1320,7 +1689,6 @@ export function extractReleaseDigest(
     /(?:插件|MCP|文件监视器|锁定.*文件夹|安装.*失败|卸载.*失败|钩子|hook|skill)/i;
   const reFixPerf = /(?:磁盘写入|CPU|泄漏|卡顿|延迟|性能|响应速度)/i;
 
-  // Score improvements (track claimed anchor phrases so each headline feature stays distinct)
   const claimedAnchors = new Set();
   const scoredImps = enImps.map((en, idx) => {
     const zh = String(zhImps[idx] || en || '').trim();
@@ -1328,7 +1696,6 @@ export function extractReleaseDigest(
     const normEn = normalizeMatchText(en);
     let score = Math.max(0, 12 - idx * 1.4);
 
-    // Official releases.json latest.highlights match
     const enPrefix = normEn.slice(0, 70);
     if (
       enPrefix.length >= 20 &&
@@ -1375,7 +1742,7 @@ export function extractReleaseDigest(
       }
     }
 
-    const isChange = reBehaviorChange.test(zh);
+    const isChange = RE_BEHAVIOR_CHANGE.test(zh) || RE_BEHAVIOR_CHANGE.test(en);
     if (reMajorVerb.test(zh)) score += 4;
     if (isChange) score += 4.5;
     if (reHighDomain.test(zh)) score += 3;
@@ -1383,7 +1750,7 @@ export function extractReleaseDigest(
     if (reEnterpriseOnly.test(zh) && headHits === 0 && sumHits === 0) {
       score -= 2.5;
     }
-    const isWinHit = isWin && reWinPlatform.test(zh);
+    const isWinHit = isWin && (RE_WIN_PLATFORM.test(zh) || RE_WIN_PLATFORM.test(en));
     if (isWinHit) score += 2;
 
     const kind = isChange && headHits === 0 ? 'change' : 'feature';
@@ -1400,7 +1767,6 @@ export function extractReleaseDigest(
     };
   });
 
-  // Score fixes
   const scoredFixes = enFixes.map((en, idx) => {
     const zh = String(zhFixes[idx] || en || '').trim();
     const normZh = normalizeMatchText(zh);
@@ -1418,7 +1784,7 @@ export function extractReleaseDigest(
     if (reFixAuthNet.test(zh)) score += 8;
     if (reFixPluginMcp.test(zh)) score += 6.5;
     if (reFixPerf.test(zh)) score += 6;
-    const isWinHit = isWin && reWinPlatform.test(zh);
+    const isWinHit = isWin && (RE_WIN_PLATFORM.test(zh) || RE_WIN_PLATFORM.test(en));
     if (isWinHit) score += 6.5;
     if (reEnterpriseOnly.test(zh) && score < 20) score -= 4;
 
@@ -1435,7 +1801,6 @@ export function extractReleaseDigest(
     };
   });
 
-  // Quota selection: keep editorial reading order within each group
   const maxImps = enImps.length >= 4 ? 4 : enImps.length;
   const pickedImps = scoredImps
     .slice()
@@ -1463,7 +1828,6 @@ export function extractReleaseDigest(
     }),
   );
 
-  // Clean TL;DR: drop redundant trailing count sentence if we already show badges
   const tldr = zhSummary
     ? zhSummary
         .replace(/[，,。]?\s*(?:共计)?包含\s*\d+\s*项改进[和与及]\s*\d+\s*项修复[。.]?$/, '。')
@@ -1480,13 +1844,424 @@ export function extractReleaseDigest(
   };
 }
 
-export function translateReleasesToZh(
+// Pure function: aggregate changes across a version span (fromVer < v <= toVer)
+export function buildRangeDiff(
+  releases,
+  fromVer = '',
+  toVer = '',
+  { platform = process.platform, surface = 'hub' } = {},
+) {
+  const list = Array.isArray(releases) ? releases.filter((r) => r && r.version) : [];
+  const sortedAll = list
+    .slice()
+    .sort((a, b) => compareVersions(b.version, a.version));
+  const availableVersions = sortedAll.map((r) => r.version).slice(0, 30);
+
+  const toNorm = normalizeVersion(toVer) || sortedAll[0]?.version || '';
+  const fromNorm = normalizeVersion(fromVer) || '';
+
+  const emptyResult = (reason) => ({
+    ok: true,
+    surface,
+    fromVersion: fromNorm,
+    toVersion: toNorm,
+    releaseCount: 0,
+    versions: [],
+    availableVersions,
+    totalImprovements: 0,
+    totalFixes: 0,
+    totalPatches: 0,
+    groups: { features: [], changes: [], windows: [], fixes: [] },
+    markdown: '',
+    emptyReason: reason,
+  });
+
+  if (sortedAll.length === 0 || !toNorm) {
+    return emptyResult('暂无可对比的版本数据。');
+  }
+
+  if (fromNorm && compareVersions(toNorm, fromNorm) <= 0) {
+    return emptyResult(
+      `当前版本（v${fromNorm}）已是或高于目标版本（v${toNorm}），无增量变更。`,
+    );
+  }
+
+  const matched = selectUpdatedReleases(sortedAll, fromNorm, toNorm);
+  if (matched.length === 0) {
+    return emptyResult(
+      `区间 v${fromNorm || '初始'} → v${toNorm} 内暂无匹配的更新记录。`,
+    );
+  }
+
+  const groups = {
+    features: [],
+    changes: [],
+    windows: [],
+    fixes: [],
+  };
+  const seenKeys = new Set();
+
+  let totalImprovements = 0;
+  let totalFixes = 0;
+  let totalPatches = 0;
+
+  const pushDedup = (groupKey, item, maxLen) => {
+    if (groups[groupKey].length >= maxLen) return;
+    const rawKey = normalizeMatchText(
+      `${item.lead || ''} ${item.body || item.en || ''}`,
+    ).slice(0, 64);
+    if (!rawKey || seenKeys.has(rawKey)) return;
+    seenKeys.add(rawKey);
+    groups[groupKey].push(item);
+  };
+
+  for (const rel of matched) {
+    const imps = Array.isArray(rel.improvements) ? rel.improvements : [];
+    const fixes = Array.isArray(rel.fixes) ? rel.fixes : [];
+    const patches = Array.isArray(rel.patches) ? rel.patches : [];
+    totalImprovements += imps.length;
+    totalFixes += fixes.length;
+    totalPatches += patches.length;
+
+    const dg =
+      rel.digest && Array.isArray(rel.digest.items)
+        ? rel.digest
+        : extractReleaseDigest(rel, { platform });
+
+    for (const it of dg.items || []) {
+      const entry = {
+        version: rel.version,
+        kind: it.kind || 'feature',
+        tag: it.tag || '核心功能',
+        platformTag: it.platformTag || '',
+        lead: it.lead || '',
+        body: it.body || '',
+        en: it.en || '',
+      };
+      const isWinItem =
+        entry.platformTag === 'Windows' ||
+        RE_WIN_PLATFORM.test(entry.lead) ||
+        RE_WIN_PLATFORM.test(entry.body) ||
+        RE_WIN_PLATFORM.test(entry.en);
+
+      if (isWinItem) {
+        entry.platformTag = 'Windows';
+        pushDedup('windows', entry, 8);
+      } else if (entry.kind === 'change') {
+        pushDedup('changes', entry, 8);
+      } else if (entry.kind === 'fix') {
+        pushDedup('fixes', entry, 8);
+      } else {
+        pushDedup('features', entry, 10);
+      }
+    }
+  }
+
+  // Fallback for summary-only / bulletless releases so range diff never returns 4 empty groups
+  if (
+    groups.features.length === 0 &&
+    groups.changes.length === 0 &&
+    groups.windows.length === 0 &&
+    groups.fixes.length === 0
+  ) {
+    for (const rel of matched) {
+      const lead = String(rel.zhHeadline || rel.headline || '').trim();
+      const body = String(rel.zhSummary || rel.summary || '').trim();
+      if (!lead && !body) continue;
+      pushDedup(
+        'features',
+        {
+          version: rel.version,
+          kind: 'feature',
+          tag: '版本摘要',
+          platformTag: '',
+          lead: lead || `v${rel.version} 更新`,
+          body: body && body !== lead ? truncateClean(body, 110) : '',
+          en: truncateClean(rel.headline || rel.summary || '', 130),
+        },
+        10,
+      );
+    }
+  }
+
+  const versions = matched.map((r) => r.version);
+  const surfaceTitle = SURFACE_LABELS[surface] || surface;
+  const spanLabel = fromNorm ? `v${fromNorm} → v${toNorm}` : `至 v${toNorm}`;
+  const mdLines = [
+    `## Antigravity ${surfaceTitle} 升级简报 (${spanLabel}，共 ${matched.length} 个版本)`,
+    `> 汇总范围：${versions.map((v) => `v${v}`).join('、')} · 共 +${totalImprovements} 项改进、${totalFixes} 项修复${totalPatches ? `、${totalPatches} 项补丁` : ''}`,
+  ];
+
+  const appendSection = (heading, arr) => {
+    if (!arr.length) return;
+    mdLines.push('', `### ${heading} (${arr.length})`);
+    for (const it of arr) {
+      const text = it.lead
+        ? `**${it.lead}**${it.body ? ` — ${it.body}` : ''}`
+        : it.body || it.en;
+      mdLines.push(`- [v${it.version}] ${text}`);
+    }
+  };
+
+  appendSection('核心功能', groups.features);
+  appendSection('行为变更', groups.changes);
+  appendSection('Windows 专属', groups.windows);
+  appendSection('关键修复', groups.fixes);
+
+  return {
+    ok: true,
+    surface,
+    fromVersion: fromNorm,
+    toVersion: toNorm,
+    releaseCount: matched.length,
+    versions,
+    availableVersions,
+    totalImprovements,
+    totalFixes,
+    totalPatches,
+    groups,
+    markdown: mdLines.join('\n'),
+    emptyReason: '',
+  };
+}
+
+function computeItemTags(zh, en, field, kind) {
+  const combined = `${zh || ''} ${en || ''}`;
+  const tags = [];
+  if (RE_WIN_PLATFORM.test(combined)) tags.push('Windows');
+  if (kind === 'change' || RE_BEHAVIOR_CHANGE.test(combined)) tags.push('行为变更');
+  if (RE_MCP_TAG.test(combined)) tags.push('MCP');
+  if (field === 'fix' || field === 'patch' || kind === 'fix') tags.push('修复');
+  if (field === 'improvement' || field === 'model' || kind === 'feature') {
+    tags.push('功能');
+  }
+  return tags;
+}
+
+function matchesTagFilter(tag, itemTags) {
+  if (!tag || tag === 'all') return true;
+  if (tag === 'windows') return itemTags.includes('Windows');
+  if (tag === 'change') return itemTags.includes('行为变更');
+  if (tag === 'mcp') return itemTags.includes('MCP');
+  if (tag === 'fix') return itemTags.includes('修复');
+  if (tag === 'feature') return itemTags.includes('功能');
+  return true;
+}
+
+// Pure function: cross-surface search across hub/cli/ide/sdk/models with multi-word AND + quick tags
+export function searchAcrossSurfaces(cacheBySurface, query = '', opts = {}) {
+  const safeCache =
+    cacheBySurface && typeof cacheBySurface === 'object' ? cacheBySurface : {};
+  const rawQuery = String(query || '').trim();
+  const tokens = rawQuery
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const tag = ['all', 'windows', 'change', 'mcp', 'fix', 'feature'].includes(
+    opts.tag,
+  )
+    ? opts.tag
+    : 'all';
+  const surfaces =
+    Array.isArray(opts.surfaces) && opts.surfaces.length > 0
+      ? opts.surfaces.filter((s) =>
+          ['hub', 'cli', 'ide', 'sdk', 'models'].includes(s),
+        )
+      : ['hub', 'cli', 'ide', 'sdk', 'models'];
+  const limit = Math.max(1, Math.min(100, Number(opts.limit) || 40));
+
+  const results = [];
+  let totalMatches = 0;
+
+  if (tokens.length === 0 && tag === 'all') {
+    return {
+      ok: true,
+      query: rawQuery,
+      tokens,
+      tag,
+      totalMatches: 0,
+      results: [],
+    };
+  }
+
+  for (const surface of surfaces) {
+    const surfaceLabel = SURFACE_LABELS[surface] || surface;
+    const entries = Array.isArray(safeCache[surface]) ? safeCache[surface] : [];
+
+    if (surface === 'models') {
+      for (const m of entries) {
+        if (!m || !m.id) continue;
+        const zh = String(m.zhSummary || m.summary || '').trim();
+        const en = String(m.summary || '').trim();
+        const haystack = [m.id, m.name, m.date, zh, en, ...(m.surfaces || [])]
+          .join(' ')
+          .toLowerCase();
+        const itemTags = computeItemTags(
+          `${m.name} ${zh}`,
+          `${m.id} ${en}`,
+          'model',
+          'feature',
+        );
+        if (!matchesTagFilter(tag, itemTags)) continue;
+        if (tokens.length > 0 && !tokens.every((t) => haystack.includes(t))) {
+          continue;
+        }
+        totalMatches++;
+        if (results.length < limit) {
+          results.push({
+            surface: 'models',
+            surfaceLabel,
+            version: m.id,
+            title: m.name || m.id,
+            titleEn: m.name || m.id,
+            date: m.date || '',
+            url: m.url || CHANGELOG_WEB_BASE,
+            zhSource: m.zhSource || 'official',
+            matches: [
+              {
+                field: 'model',
+                fieldLabel: '模型动态',
+                zh: zh || m.name,
+                en: en || m.name,
+                tags: itemTags.filter((t) => t !== '功能'),
+              },
+            ],
+          });
+        }
+      }
+      continue;
+    }
+
+    for (const r of entries) {
+      if (!r || !r.version) continue;
+      const metaText = `${surface} ${surfaceLabel} v${r.version} ${r.version} ${r.date || ''}`.toLowerCase();
+      const candidates = [];
+
+      if (r.zhHeadline || r.headline) {
+        candidates.push({
+          field: 'headline',
+          fieldLabel: '标题',
+          zh: r.zhHeadline || r.headline || '',
+          en: r.headline || '',
+          kind: 'feature',
+        });
+      }
+      if (r.zhSummary || r.summary) {
+        candidates.push({
+          field: 'summary',
+          fieldLabel: '简介',
+          zh: r.zhSummary || r.summary || '',
+          en: r.summary || '',
+          kind: 'feature',
+        });
+      }
+      if (r.digest && Array.isArray(r.digest.items)) {
+        for (const it of r.digest.items) {
+          const zhText = it.lead
+            ? `${it.lead}${it.body ? ` — ${it.body}` : ''}`
+            : it.body || '';
+          candidates.push({
+            field: 'digest',
+            fieldLabel: '核心摘要',
+            zh: zhText,
+            en: it.en || '',
+            kind: it.kind || 'feature',
+          });
+        }
+      }
+      const addList = (enArr, zhArr, field, fieldLabel, kind) => {
+        const len = Math.max(
+          Array.isArray(enArr) ? enArr.length : 0,
+          Array.isArray(zhArr) ? zhArr.length : 0,
+        );
+        for (let i = 0; i < len; i++) {
+          const en = (enArr && enArr[i]) || '';
+          const zh = (zhArr && zhArr[i]) || en;
+          if (!zh && !en) continue;
+          candidates.push({ field, fieldLabel, zh, en, kind });
+        }
+      };
+      addList(r.improvements, r.zhImprovements, 'improvement', '改进', 'feature');
+      addList(r.fixes, r.zhFixes, 'fix', '修复', 'fix');
+      addList(r.patches, r.zhPatches, 'patch', '补丁', 'fix');
+
+      const matchedItems = [];
+      const seenItemNorm = new Set();
+
+      for (const c of candidates) {
+        const itemTags = computeItemTags(c.zh, c.en, c.field, c.kind);
+        if (!matchesTagFilter(tag, itemTags)) continue;
+
+        const ownText = `${c.zh} ${c.en}`.toLowerCase();
+        const combinedWithMeta = `${metaText} ${ownText}`;
+        if (tokens.length > 0) {
+          if (!tokens.every((t) => combinedWithMeta.includes(t))) continue;
+          // Avoid duplicating every bullet when only the version number matched
+          const allMatchedInMetaOnly = tokens.every((t) => metaText.includes(t));
+          if (allMatchedInMetaOnly && c.field !== 'headline' && c.field !== 'digest') {
+            continue;
+          }
+        }
+
+        const dedupKey = normalizeMatchText(c.zh || c.en).slice(0, 64);
+        if (seenItemNorm.has(dedupKey)) continue;
+        seenItemNorm.add(dedupKey);
+
+        matchedItems.push({
+          field: c.field,
+          fieldLabel: c.fieldLabel,
+          zh: c.zh,
+          en: c.en,
+          tags: itemTags.filter((t) => ['Windows', '行为变更', 'MCP'].includes(t)),
+        });
+        if (matchedItems.length >= 6) break;
+      }
+
+      if (matchedItems.length > 0) {
+        totalMatches++;
+        if (results.length < limit) {
+          results.push({
+            surface,
+            surfaceLabel,
+            version: r.version,
+            title: r.zhHeadline || r.headline || `v${r.version} 更新`,
+            titleEn: r.headline || `v${r.version}`,
+            date: r.date || '',
+            url: r.url || CHANGELOG_WEB_BASE,
+            zhSource: r.zhSource || 'official',
+            matches: matchedItems,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    query: rawQuery,
+    tokens,
+    tag,
+    totalMatches,
+    results,
+  };
+}
+
+export async function translateReleasesToZh(
   releases,
   exePath = '',
   surface = 'hub',
-  { forceRefresh = false, officialHighlightsByVersion = null } = {},
+  {
+    forceRefresh = false,
+    officialHighlightsByVersion = null,
+    skipNetwork = false,
+    skipOfficialFetch = skipNetwork,
+    skipMachineTranslate = skipNetwork,
+  } = {},
 ) {
-  const officialMap = fetchOfficialZhReleasesBundle(exePath, { forceRefresh });
+  const officialMap = await fetchOfficialZhReleasesBundle(exePath, {
+    forceRefresh,
+    skipNetwork: skipOfficialFetch,
+  });
   const cache = readZhCache();
   let cacheDirty = false;
 
@@ -1557,13 +2332,23 @@ export function translateReleasesToZh(
         zhFixes: hit.zhFixes,
         zhPatches: hit.zhPatches,
       };
+    } else if (skipMachineTranslate) {
+      out[i] = {
+        ...r,
+        zhSource: 'machine',
+        zhHeadline: r.headline || '',
+        zhSummary: r.summary || '',
+        zhImprovements: [...(r.improvements || [])],
+        zhFixes: [...(r.fixes || [])],
+        zhPatches: [...(r.patches || [])],
+      };
     } else {
       toTranslate.push(r);
       toTranslateIdx.push(i);
     }
   }
 
-  if (toTranslate.length > 0) {
+  if (toTranslate.length > 0 && !skipMachineTranslate) {
     const flat = [];
     const meta = [];
 
@@ -1598,7 +2383,7 @@ export function translateReleasesToZh(
       meta.push(entry);
     }
 
-    const translated = translateBatchToZh(flat, exePath);
+    const translated = await translateBatchToZh(flat, exePath);
 
     for (let k = 0; k < toTranslate.length; k++) {
       const r = toTranslate[k];
@@ -1651,7 +2436,8 @@ export function findLatestProxyDoctor() {
   if (process.platform !== 'win32') return '';
   const localAppData =
     process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  const root = path.join(localAppData, 'antigravity-proxy');
+  const root =
+    process.env.AGY_PROXY_ROOT || path.join(localAppData, 'antigravity-proxy');
   if (!fs.existsSync(root)) return '';
 
   const candidates = [];
@@ -1682,27 +2468,103 @@ export function findLatestProxyDoctor() {
   return candidates[0]?.path || '';
 }
 
-function probeTcpPortSync(host, port, timeoutMs = 450) {
-  if (!host || !port) return null;
-  try {
-    const script =
-      'const net=require("node:net");const s=net.createConnection({host:process.argv[1],port:Number(process.argv[2])});const t=setTimeout(()=>{s.destroy();process.exit(2);},Number(process.argv[3]));s.once("connect",()=>{clearTimeout(t);s.end();process.exit(0);});s.once("error",()=>{clearTimeout(t);process.exit(1);});';
-    execFileSync(
-      process.execPath,
-      ['-e', script, String(host), String(port), String(timeoutMs)],
-      {
-        timeout: timeoutMs + 1500,
-        windowsHide: true,
-        stdio: 'ignore',
-      },
-    );
-    return true;
-  } catch {
-    return false;
+// Native async TCP port probe with latency measurement (replaces spawning child node -e process)
+export function probeTcpPortTimed(host, port, timeoutMs = 450) {
+  if (!host || !port || Number(port) <= 0 || Number(port) > 65535) {
+    return Promise.resolve({ reachable: null, latencyMs: null });
   }
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    let settled = false;
+    const socket = net.createConnection({
+      host: String(host),
+      port: Number(port),
+    });
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const latencyMs = ok ? Math.max(0, Date.now() - startedAt) : null;
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+      resolve({ reachable: ok, latencyMs });
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
 }
 
-export function checkProxyPatchHealth(exePath = '') {
+export async function probeTcpPort(host, port, timeoutMs = 450) {
+  const res = await probeTcpPortTimed(host, port, timeoutMs);
+  return res.reachable;
+}
+
+const COMMON_LOCAL_PROXY_PORTS = [
+  { port: 7897, hint: 'Clash Verge / Mihomo' },
+  { port: 7890, hint: 'Clash / Mihomo' },
+  { port: 7891, hint: 'Clash SOCKS' },
+  { port: 10808, hint: 'v2rayN / Xray SOCKS' },
+  { port: 10809, hint: 'v2rayN / Xray HTTP' },
+  { port: 1080, hint: 'Local SOCKS' },
+  { port: 2080, hint: 'Sing-box / NekoBox' },
+  { port: 10801, hint: 'Local Proxy' },
+];
+
+// Strictly loopback-only (127.0.0.1) concurrent TCP probe of common local proxy ports.
+// Zero process enumeration, zero command-line inspection, zero external network access.
+export async function scanLocalProxyPorts({
+  extraPorts = [],
+  excludePort = 0,
+  timeoutMs = 220,
+  probeFn = null,
+} = {}) {
+  const seen = new Set();
+  const targets = [];
+  for (const item of COMMON_LOCAL_PROXY_PORTS) {
+    if (item.port === excludePort || seen.has(item.port)) continue;
+    seen.add(item.port);
+    targets.push(item);
+  }
+  for (const rawPort of extraPorts || []) {
+    const p = Number(rawPort);
+    if (!Number.isInteger(p) || p <= 0 || p > 65535 || p === excludePort || seen.has(p)) {
+      continue;
+    }
+    seen.add(p);
+    targets.push({ port: p, hint: 'Configured Proxy' });
+  }
+
+  const results = await Promise.all(
+    targets.map(async ({ port, hint }) => {
+      if (typeof probeFn === 'function') {
+        const started = Date.now();
+        const r = await probeFn('127.0.0.1', port, timeoutMs);
+        const reachable = typeof r === 'object' && r !== null ? Boolean(r.reachable) : Boolean(r);
+        const latencyMs =
+          typeof r === 'object' && r !== null && Number.isFinite(r.latencyMs)
+            ? r.latencyMs
+            : reachable
+              ? Math.max(0, Date.now() - started)
+              : null;
+        return reachable ? { host: '127.0.0.1', port, hint, latencyMs } : null;
+      }
+      const res = await probeTcpPortTimed('127.0.0.1', port, timeoutMs);
+      return res.reachable
+        ? { host: '127.0.0.1', port, hint, latencyMs: res.latencyMs }
+        : null;
+    }),
+  );
+  return results.filter(Boolean);
+}
+
+export async function checkProxyPatchHealth(
+  exePath = '',
+  { probeFn = undefined, doctorPathOverride = undefined, scanAlternatives = true } = {},
+) {
   const targetExe = exePath || findLocalAntigravityExe();
   if (!targetExe || process.platform !== 'win32') {
     return {
@@ -1714,7 +2576,10 @@ export function checkProxyPatchHealth(exePath = '') {
   const installDir = path.dirname(targetExe);
   const dllPath = path.join(installDir, 'version.dll');
   const configPath = path.join(installDir, 'config.json');
-  const doctorPath = findLatestProxyDoctor();
+  const doctorPath =
+    doctorPathOverride !== undefined
+      ? String(doctorPathOverride || '')
+      : findLatestProxyDoctor();
   const monitorPluginPath = path.join(
     os.homedir(),
     '.gemini',
@@ -1748,8 +2613,32 @@ export function checkProxyPatchHealth(exePath = '') {
   }
 
   let proxyReachable = null;
+  let proxyLatencyMs = null;
   if (dllPresent && configValid && proxyHost && proxyPort > 0) {
-    proxyReachable = probeTcpPortSync(proxyHost, proxyPort, 450);
+    if (typeof probeFn === 'function') {
+      const started = Date.now();
+      const raw = await probeFn(proxyHost, proxyPort, 450);
+      if (typeof raw === 'object' && raw !== null && 'reachable' in raw) {
+        proxyReachable = raw.reachable;
+        proxyLatencyMs = Number.isFinite(raw.latencyMs) ? raw.latencyMs : null;
+      } else {
+        proxyReachable = raw;
+        proxyLatencyMs = raw === true ? Math.max(0, Date.now() - started) : null;
+      }
+    } else {
+      const timed = await probeTcpPortTimed(proxyHost, proxyPort, 450);
+      proxyReachable = timed.reachable;
+      proxyLatencyMs = timed.latencyMs;
+    }
+  }
+
+  let detectedProxyPorts = [];
+  if (dllPresent && configValid && proxyReachable === false && scanAlternatives) {
+    detectedProxyPorts = await scanLocalProxyPorts({
+      excludePort: proxyPort,
+      timeoutMs: 220,
+      probeFn: typeof probeFn === 'function' ? probeFn : null,
+    });
   }
 
   let status = 'ok';
@@ -1765,10 +2654,18 @@ export function checkProxyPatchHealth(exePath = '') {
     summary = 'config.json 缺失或代理配置无效，可一键修复';
   } else if (proxyReachable === false) {
     status = 'proxy_down';
-    summary = `补丁完整，但本地代理端口未监听（${proxyEndpoint}）`;
+    const altHint =
+      detectedProxyPorts.length > 0
+        ? `；检测到本机活跃代理端口：${detectedProxyPorts
+            .slice(0, 3)
+            .map((p) => `${p.host}:${p.port}${Number.isFinite(p.latencyMs) ? ` (${p.latencyMs}ms)` : ''}`)
+            .join('、')}`
+        : '';
+    summary = `补丁完整，但本地代理端口未监听（${proxyEndpoint}）${altHint}`;
   } else {
     status = 'ok';
-    summary = `代理补丁与端口均正常（${proxyEndpoint}）`;
+    const latStr = Number.isFinite(proxyLatencyMs) ? ` · ${proxyLatencyMs}ms` : '';
+    summary = `代理补丁与端口均正常（${proxyEndpoint}${latStr}）`;
   }
 
   const needsRepair =
@@ -1781,6 +2678,8 @@ export function checkProxyPatchHealth(exePath = '') {
     healthy: status === 'ok',
     needsRepair,
     proxyReachable,
+    proxyLatencyMs,
+    detectedProxyPorts,
     summary,
     installDir,
     dllPresent,
@@ -1793,8 +2692,9 @@ export function checkProxyPatchHealth(exePath = '') {
   };
 }
 
-export function repairProxyPatch(exePath = '') {
-  const before = checkProxyPatchHealth(exePath);
+export async function repairProxyPatch(exePath = '') {
+  resetProxyCache();
+  const before = await checkProxyPatchHealth(exePath);
   if (!before.supported) {
     return { ok: false, error: before.summary, health: before };
   }
@@ -1806,7 +2706,7 @@ export function repairProxyPatch(exePath = '') {
     };
   }
   try {
-    const out = execFileSync(
+    const { stdout: out } = await execFileAsync(
       'powershell.exe',
       [
         '-NoProfile',
@@ -1821,34 +2721,43 @@ export function repairProxyPatch(exePath = '') {
         before.installDir,
         '-Yes',
       ],
-      {
-        encoding: 'utf8',
-        timeout: 30000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
+      { timeout: 30000 },
     );
-    const after = checkProxyPatchHealth(exePath);
+    resetProxyCache();
+    const after = await checkProxyPatchHealth(exePath);
     const lines = String(out || '')
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
+    const summary = after.healthy
+      ? `代理补丁修复完成：${after.summary}（若客户端刚补回 DLL，重启后生效）`
+      : `已执行修复，当前状态：${after.summary}`;
+    recordStateEvent({
+      type: 'proxy_repair',
+      status: after.status,
+      summary,
+    });
     return {
       ok: after.healthy,
-      summary: after.healthy
-        ? `代理补丁修复完成：${after.summary}（若客户端刚补回 DLL，重启后生效）`
-        : `已执行修复，当前状态：${after.summary}`,
+      summary,
       health: after,
       outputTail: lines.slice(-6),
     };
   } catch (err) {
-    const after = checkProxyPatchHealth(exePath);
+    resetProxyCache();
+    const after = await checkProxyPatchHealth(exePath);
+    const summary = after.healthy
+      ? `修复完成：${after.summary}`
+      : `修复失败：${after.summary}`;
+    recordStateEvent({
+      type: 'proxy_repair',
+      status: after.status,
+      summary,
+    });
     return {
       ok: after.healthy,
       error: String(err?.stderr || err?.message || err).slice(0, 400),
-      summary: after.healthy
-        ? `修复完成：${after.summary}`
-        : `修复失败：${after.summary}`,
+      summary,
       health: after,
     };
   }
@@ -1883,7 +2792,6 @@ export function parseModelLaunches(releasesJsonData) {
     })
     .filter((m) => m.id);
 
-  // Deduplicate by id preserving newest-first order
   const seen = new Set();
   const deduped = [];
   for (const m of models) {
@@ -1894,13 +2802,21 @@ export function parseModelLaunches(releasesJsonData) {
   return deduped;
 }
 
-export function translateModelLaunchesToZh(
+export async function translateModelLaunchesToZh(
   models,
   exePath = '',
-  { forceRefresh = false } = {},
+  {
+    forceRefresh = false,
+    skipNetwork = false,
+    skipOfficialFetch = skipNetwork,
+    skipMachineTranslate = skipNetwork,
+  } = {},
 ) {
   if (!Array.isArray(models) || models.length === 0) return [];
-  const officialMap = fetchOfficialZhReleasesBundle(exePath, { forceRefresh });
+  const officialMap = await fetchOfficialZhReleasesBundle(exePath, {
+    forceRefresh,
+    skipNetwork: skipOfficialFetch,
+  });
   const cache = readZhCache();
   let dirty = false;
   const pending = [];
@@ -1920,18 +2836,24 @@ export function translateModelLaunchesToZh(
     }
     const key = `model:${m.id}`;
     const hit = cache[key];
-    if (hit && hit.summary === m.summary && /[\u4e00-\u9fff]/.test(hit.zhSummary || '')) {
+    if (
+      hit &&
+      hit.summary === m.summary &&
+      /[\u4e00-\u9fff]/.test(hit.zhSummary || '')
+    ) {
       out[i] = { ...m, zhSource: 'machine', zhSummary: hit.zhSummary };
     } else if (!m.summary) {
       out[i] = { ...m, zhSource: 'official', zhSummary: '' };
+    } else if (skipMachineTranslate) {
+      out[i] = { ...m, zhSource: 'machine', zhSummary: m.summary };
     } else {
       pending.push(m.summary);
       pendingIdx.push(i);
     }
   }
 
-  if (pending.length > 0) {
-    const zhList = translateBatchToZh(pending, exePath);
+  if (pending.length > 0 && !skipMachineTranslate) {
+    const zhList = await translateBatchToZh(pending, exePath);
     for (let k = 0; k < pendingIdx.length; k++) {
       const idx = pendingIdx[k];
       const m = models[idx];
@@ -1951,9 +2873,6 @@ export function translateModelLaunchesToZh(
   if (dirty) writeZhCache(cache);
   return out;
 }
-
-
-
 
 function parseCliArgs(argv) {
   const positional = [];
@@ -1976,18 +2895,20 @@ function parseCliArgs(argv) {
   return { cmd: positional[0] || 'status', positional, flags };
 }
 
-function runCli() {
+async function runCli() {
   const { cmd, flags } = parseCliArgs(process.argv.slice(2));
   const exePath = findLocalAntigravityExe();
   const stat = getExeStat(exePath);
-  const localVersion = readLocalAppVersion(exePath);
+  const localVersion = await readLocalAppVersion(exePath);
 
   if (cmd === 'init') {
     if (!localVersion || !stat) {
       console.error('Could not detect local Antigravity.exe version.');
       process.exit(1);
     }
+    const prev = readState();
     const nextState = {
+      ...prev,
       lastSeenVersion: localVersion,
       exePath,
       exeMtimeMs: stat.mtimeMs,
@@ -2038,34 +2959,46 @@ function runCli() {
   }
 
   if (cmd === 'proxy-check') {
-    console.log(JSON.stringify(checkProxyPatchHealth(exePath), null, 2));
+    console.log(JSON.stringify(await checkProxyPatchHealth(exePath), null, 2));
     return;
   }
 
   if (cmd === 'proxy-repair') {
-    const res = repairProxyPatch(exePath);
+    const res = await repairProxyPatch(exePath);
     console.log(JSON.stringify(res, null, 2));
     if (!res.ok) process.exit(1);
     return;
   }
 
+  if (cmd === 'clear-cache') {
+    console.log(JSON.stringify({ ok: true, ...clearAllCaches() }, null, 2));
+    return;
+  }
+
   if (cmd === 'models') {
-    const relRes = fetchText(RELEASES_JSON_URL, exePath);
+    const relRes = await fetchText(RELEASES_JSON_URL, exePath);
     if (!relRes.ok) {
       console.error(`Failed to fetch ${RELEASES_JSON_URL}: ${relRes.error}`);
       process.exit(1);
     }
     const parsed = JSON.parse(relRes.text);
-    const models = translateModelLaunchesToZh(parseModelLaunches(parsed), exePath);
+    const models = await translateModelLaunchesToZh(
+      parseModelLaunches(parsed),
+      exePath,
+    );
     console.log(JSON.stringify({ count: models.length, models }, null, 2));
     return;
   }
 
   if (cmd === 'status') {
     const state = readState();
+    const [relRes, scheduledTask, proxyPatch] = await Promise.all([
+      fetchText(RELEASES_JSON_URL, exePath),
+      getScheduledTaskStatus(),
+      checkProxyPatchHealth(exePath),
+    ]);
     let officialLatest = null;
     let latestModel = null;
-    const relRes = fetchText(RELEASES_JSON_URL, exePath);
     if (relRes.ok) {
       try {
         const parsed = JSON.parse(relRes.text);
@@ -2087,14 +3020,15 @@ function runCli() {
           stateFile: getStateFilePath(),
           settingsFile: getSettingsPath(),
           settings: readSettings(),
-          scheduledTask: getScheduledTaskStatus(),
+          scheduledTask,
           lastSeenVersion: state.lastSeenVersion || null,
           pendingVersion: state.pendingVersion || null,
           knownModels: state.knownModels || [],
           officialLatestHub: officialLatest,
           latestOfficialModel: latestModel,
           updateAvailable,
-          proxyPatch: checkProxyPatchHealth(exePath),
+          proxyPatch,
+          recentEvents: getRecentEvents(10),
         },
         null,
         2,
@@ -2105,7 +3039,7 @@ function runCli() {
 
   if (cmd === 'latest' || cmd === 'fetch') {
     const surface = String(flags.surface || 'hub').toLowerCase();
-    const fetched = fetchText(CHANGELOG_MD_URL, exePath);
+    const fetched = await fetchText(CHANGELOG_MD_URL, exePath);
     if (!fetched.ok) {
       console.error(`Failed to fetch ${CHANGELOG_MD_URL}: ${fetched.error}`);
       process.exit(1);
@@ -2153,5 +3087,8 @@ const isDirectRun =
   path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
 
 if (isDirectRun) {
-  runCli();
+  runCli().catch((err) => {
+    console.error(String(err?.stack || err));
+    process.exit(1);
+  });
 }

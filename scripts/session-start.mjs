@@ -36,7 +36,7 @@ function drainStdin(timeoutMs = 150) {
 
 function launchDetachedWorker(scriptDir) {
   if (process.platform === 'win32') {
-    // Primary: trigger our user-level Scheduled Task so the worker and Edge popup
+    // Primary: trigger our user-level Scheduled Task so the worker and popup
     // run completely outside the hook runner's Windows Job Object (KILL_ON_JOB_CLOSE).
     try {
       execFileSync(
@@ -50,16 +50,19 @@ function launchDetachedWorker(scriptDir) {
       );
       return;
     } catch {
-      // Fallback if user deleted the scheduled task
+      // Fallback if user deleted the scheduled task: pass path via env var to prevent
+      // PowerShell $, `, ', or " interpolation/injection bugs.
       const vbs = path.join(scriptDir, 'run-hidden.vbs');
-      const esc = (s) => s.replace(/'/g, "''");
-      const ps = `(New-Object -ComObject Shell.Application).ShellExecute('wscript.exe', '//B //Nologo "${esc(vbs)}"', '', 'open', 0)`;
+      const ps =
+        `$arg = '//B //Nologo "' + ($env:AGY_VBS_PATH -replace '"', '""') + '"'; ` +
+        `(New-Object -ComObject Shell.Application).ShellExecute('wscript.exe', $arg, '', 'open', 0)`;
       execFileSync(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps],
         {
           timeout: 4000,
           windowsHide: true,
+          env: { ...process.env, AGY_VBS_PATH: vbs },
           stdio: 'ignore',
         },
       );

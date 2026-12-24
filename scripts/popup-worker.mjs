@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ import {
   NETWORK_RETRY_COOLDOWN_MS,
   PENDING_DOC_COOLDOWN_MS,
   RELEASES_JSON_URL,
+  appendStateEvent,
   checkProxyPatchHealth,
   compareVersions,
   extractReleaseDigest,
@@ -30,80 +31,160 @@ import {
   translateModelLaunchesToZh,
   translateReleasesToZh,
   writeDocsCache,
+  writeJsonAtomic,
   writeState,
 } from './changelog-core.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CORE_SCRIPT_PATH = path.join(SCRIPT_DIR, 'changelog-core.mjs');
+const LOCK_MAX_AGE_MS = 10 * 60 * 1000;
 
 function openNativeToastPopup(dataPath) {
-  if (process.platform !== 'win32') return 'unsupported-os';
+  if (process.platform !== 'win32') return Promise.resolve('unsupported-os');
   const ps1 = path.join(SCRIPT_DIR, 'toast-popup.ps1');
-  if (!fs.existsSync(ps1)) return 'missing-ps1';
+  if (!fs.existsSync(ps1)) return Promise.resolve('missing-ps1');
 
-  spawnSync(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-STA',
-      '-WindowStyle',
-      'Hidden',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      ps1,
-      '-DataPath',
-      dataPath,
-    ],
-    {
-      stdio: 'ignore',
-      windowsHide: true,
-    },
-  );
-  return 'wpf-toast';
+  return new Promise((resolve) => {
+    const child = spawn(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-STA',
+        '-WindowStyle',
+        'Hidden',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        ps1,
+        '-DataPath',
+        dataPath,
+      ],
+      {
+        stdio: 'ignore',
+        windowsHide: true,
+      },
+    );
+    child.once('error', () => resolve('spawn-error'));
+    child.once('close', () => resolve('wpf-toast'));
+  });
 }
 
 function triggerDetachedOpenTask() {
-  if (process.platform !== 'win32') return false;
-  try {
-    execFileSync(
+  if (process.platform !== 'win32') return Promise.resolve(false);
+  return new Promise((resolve) => {
+    execFile(
       'schtasks.exe',
       ['/Run', '/TN', 'AntigravityChangelogOpen'],
-      { timeout: 4000, windowsHide: true, stdio: 'ignore' },
+      { timeout: 4000, windowsHide: true },
+      (err) => resolve(!err),
     );
+  });
+}
+
+export function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    // EPERM means the process exists but we lack permission to signal it
+    return err?.code === 'EPERM';
   }
 }
 
-function acquireLock() {
-  const dir = getStateDir();
-  fs.mkdirSync(dir, { recursive: true });
-  const lockPath = path.join(dir, 'popup.lock');
+export function acquireLock({
+  stateDir = getStateDir(),
+  now = Date.now(),
+  pidAliveFn = isPidAlive,
+} = {}) {
+  fs.mkdirSync(stateDir, { recursive: true });
+  const lockPath = path.join(stateDir, 'popup.lock');
   try {
     if (fs.existsSync(lockPath)) {
-      const st = fs.statSync(lockPath);
-      if (Date.now() - st.mtimeMs < 60_000) return null;
-      fs.unlinkSync(lockPath);
+      let holderPid = 0;
+      let startedAt = 0;
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8').trim();
+        if (raw.startsWith('{')) {
+          const parsed = JSON.parse(raw);
+          holderPid = Number(parsed?.pid) || 0;
+          startedAt = Number(parsed?.startedAt) || 0;
+        } else {
+          holderPid = Number.parseInt(raw, 10) || 0;
+        }
+      } catch {
+        holderPid = 0;
+      }
+      if (!startedAt) {
+        try {
+          startedAt = fs.statSync(lockPath).mtimeMs;
+        } catch {
+          startedAt = 0;
+        }
+      }
+
+      const withinHardCap = startedAt > 0 && now - startedAt < LOCK_MAX_AGE_MS;
+      if (holderPid > 0 && withinHardCap && pidAliveFn(holderPid)) {
+        return null;
+      }
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // another process may have removed it concurrently
+      }
     }
+
     const fd = fs.openSync(lockPath, 'wx');
-    fs.writeSync(fd, String(process.pid));
-    fs.closeSync(fd);
+    try {
+      const payload = JSON.stringify({ pid: process.pid, startedAt: now });
+      fs.writeSync(fd, payload, 0, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
     return lockPath;
   } catch {
     return null;
   }
 }
 
-function releaseLock(lockPath) {
+export function releaseLock(lockPath) {
   if (!lockPath) return;
   try {
     fs.unlinkSync(lockPath);
   } catch {
     // ignore
   }
+}
+
+// Pure state-machine evaluator for app update + autoPopup=false + pre_update interaction
+export function evaluateAutoPopupGuard({
+  appUpdateDetected,
+  simulateFrom,
+  settings,
+  preUpdateVersion,
+}) {
+  const autoPopupEnabled = Boolean(settings?.autoPopup);
+  const shouldPopupAppUpdate = Boolean(
+    appUpdateDetected && (simulateFrom || autoPopupEnabled),
+  );
+  // Critical guard: NEVER trigger pre_update when an app update was detected (even if autoPopup=false suppressed the popup)
+  // and NEVER trigger pre_update when autoPopup is disabled unless explicitly simulated.
+  const shouldTriggerPreUpdate = Boolean(
+    !appUpdateDetected &&
+      !shouldPopupAppUpdate &&
+      autoPopupEnabled &&
+      settings?.preUpdateNotice &&
+      preUpdateVersion,
+  );
+  return {
+    shouldPopupAppUpdate,
+    shouldTriggerPreUpdate,
+    suppressedByAutoPopup: Boolean(
+      appUpdateDetected && !simulateFrom && !autoPopupEnabled,
+    ),
+  };
 }
 
 function parseArgs(argv) {
@@ -124,7 +205,7 @@ function parseArgs(argv) {
   return flags;
 }
 
-function checkRemoteMeta({
+async function checkRemoteMeta({
   exePath,
   state,
   settings,
@@ -133,7 +214,7 @@ function checkRemoteMeta({
   simulateModel,
   now,
 }) {
-  const relRes = fetchText(RELEASES_JSON_URL, exePath);
+  const relRes = await fetchText(RELEASES_JSON_URL, exePath);
   if (!relRes.ok) {
     return { newModels: [], preUpdateVersion: '', statePatch: {} };
   }
@@ -151,7 +232,7 @@ function checkRemoteMeta({
   const allModels = parseModelLaunches(parsed);
   if (allModels.length > 0 && (simulateModel || settings.modelAlerts)) {
     if (simulateModel) {
-      newModels = translateModelLaunchesToZh(allModels.slice(0, 1), exePath);
+      newModels = await translateModelLaunchesToZh(allModels.slice(0, 1), exePath);
     } else {
       const known = Array.isArray(state.knownModels) ? state.knownModels : [];
       const allIds = allModels.map((m) => m.id);
@@ -161,7 +242,7 @@ function checkRemoteMeta({
         const knownSet = new Set(known);
         const fresh = allModels.filter((m) => !knownSet.has(m.id)).slice(0, 3);
         if (fresh.length > 0) {
-          newModels = translateModelLaunchesToZh(fresh, exePath);
+          newModels = await translateModelLaunchesToZh(fresh, exePath);
           if (!dryRun) {
             statePatch.knownModels = Array.from(new Set([...allIds, ...known]));
           }
@@ -174,6 +255,7 @@ function checkRemoteMeta({
   const latestHubVer = normalizeVersion(parsed?.latest?.hub?.version || '');
   if (
     settings.preUpdateNotice &&
+    settings.autoPopup &&
     localVersion &&
     latestHubVer &&
     compareVersions(latestHubVer, localVersion) > 0 &&
@@ -188,7 +270,7 @@ function checkRemoteMeta({
   return { newModels, preUpdateVersion, statePatch };
 }
 
-function run() {
+export async function run() {
   const flags = parseArgs(process.argv.slice(2));
   const simulateFrom = flags.simulate ? normalizeVersion(flags.simulate) : '';
   const simulateModel = Boolean(flags['simulate-model']);
@@ -203,10 +285,9 @@ function run() {
       console.error(`No cached popup JSON found at ${dataPath}`);
       process.exit(1);
     }
-    // Refresh live proxy health, user settings, and ensure digest exists on cached releases
     try {
       const existing = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
-      existing.proxyHealth = checkProxyPatchHealth(findLocalAntigravityExe());
+      existing.proxyHealth = await checkProxyPatchHealth(findLocalAntigravityExe());
       existing.settings = readSettings();
       existing.coreScriptPath = CORE_SCRIPT_PATH;
       existing.nodeExePath = process.execPath;
@@ -214,7 +295,9 @@ function run() {
         const disk = readDocsCache();
         const latestHub = disk?.releasesJson?.latest?.hub;
         const latestVer = normalizeVersion(latestHub?.version || '');
-        const latestHl = Array.isArray(latestHub?.highlights) ? latestHub.highlights : [];
+        const latestHl = Array.isArray(latestHub?.highlights)
+          ? latestHub.highlights
+          : [];
         existing.releases = existing.releases.map((r) =>
           r && !r.digest
             ? {
@@ -227,14 +310,14 @@ function run() {
             : r,
         );
       }
-      fs.writeFileSync(dataPath, JSON.stringify(existing, null, 2) + '\n', 'utf8');
+      writeJsonAtomic(dataPath, existing, { indent: 2 });
     } catch {
       // ignore
     }
     const mode =
-      viaTask && triggerDetachedOpenTask()
+      viaTask && (await triggerDetachedOpenTask())
         ? 'wpf-toast-task'
-        : openNativeToastPopup(dataPath);
+        : await openNativeToastPopup(dataPath);
     console.log(JSON.stringify({ ok: true, mode, dataPath }));
     return;
   }
@@ -256,19 +339,22 @@ function run() {
 
   const needsRemoteMetaCheck =
     simulateModel ||
-    ((settings.modelAlerts || settings.preUpdateNotice) &&
+    ((settings.modelAlerts || (settings.preUpdateNotice && settings.autoPopup)) &&
       (!Array.isArray(state.knownModels) ||
         state.knownModels.length === 0 ||
         !state.lastModelCheckAt ||
         now - state.lastModelCheckAt >= MODEL_CHECK_INTERVAL_MS));
 
-  // Ultra-fast skip when neither exe changed nor remote check interval elapsed
   if (!simulateFrom && exeUnchanged && !needsRemoteMetaCheck) {
     return;
   }
 
-  // Background watcher only pops up while user is actually running Antigravity
-  if (ifRunning && !simulateFrom && !simulateModel && !isAntigravityRunning()) {
+  if (
+    ifRunning &&
+    !simulateFrom &&
+    !simulateModel &&
+    !(await isAntigravityRunning())
+  ) {
     return;
   }
 
@@ -280,6 +366,7 @@ function run() {
     let nextState = { ...state };
     let stateDirty = false;
 
+    let appUpdateDetected = false;
     let appUpdated = false;
     let preUpdateTriggered = false;
     let proxyAlert = false;
@@ -293,7 +380,7 @@ function run() {
 
     // 1. Check App binary update if exe changed or simulated
     if (simulateFrom || !exeUnchanged) {
-      const currentVersion = readLocalAppVersion(exePath);
+      const currentVersion = await readLocalAppVersion(exePath);
       if (currentVersion) {
         currentLocalVersion = currentVersion;
         fromVersion = simulateFrom || normalizeVersion(state.lastSeenVersion);
@@ -325,6 +412,35 @@ function run() {
             updatedAt: new Date().toISOString(),
           };
           stateDirty = true;
+        } else if (!simulateFrom && !settings.autoPopup) {
+          // autoPopup is disabled: record the version transition cleanly in state & event ledger
+          // without swallowing the history or mistakenly triggering pre_update!
+          appUpdateDetected = true;
+          nextState = appendStateEvent(
+            {
+              ...nextState,
+              lastSeenVersion: currentVersion,
+              lastSuppressedUpdate: {
+                fromVersion,
+                toVersion: currentVersion,
+                at: new Date().toISOString(),
+              },
+              exePath,
+              exeMtimeMs: stat.mtimeMs,
+              exeSize: stat.size,
+              pendingVersion: '',
+              pendingReason: '',
+              pendingAttempts: 0,
+              updatedAt: new Date().toISOString(),
+            },
+            {
+              type: 'app_update',
+              fromVersion,
+              toVersion: currentVersion,
+              summary: `检测到客户端更新 v${fromVersion} → v${currentVersion}（自动弹窗已关闭，已记录足迹）`,
+            },
+          );
+          stateDirty = true;
         } else {
           const inCooldown =
             !simulateFrom &&
@@ -337,7 +453,7 @@ function run() {
                 : PENDING_DOC_COOLDOWN_MS);
 
           if (!inCooldown) {
-            const fetched = fetchText(CHANGELOG_MD_URL, exePath);
+            const fetched = await fetchText(CHANGELOG_MD_URL, exePath);
             if (!fetched.ok) {
               const attempts =
                 state.pendingVersion === currentVersion
@@ -377,23 +493,35 @@ function run() {
                   ? { [normalizeVersion(diskRel.version)]: diskRel.highlights }
                   : null;
               if (exactVersionPublished) {
-                nextState = {
-                  ...nextState,
-                  lastSeenVersion: currentVersion,
-                  exePath,
-                  exeMtimeMs: stat.mtimeMs,
-                  exeSize: stat.size,
-                  pendingVersion: '',
-                  pendingReason: '',
-                  pendingAttempts: 0,
-                  lastPushedFrom: fromVersion,
-                  lastPushedTo: currentVersion,
-                  updatedAt: new Date().toISOString(),
-                };
+                nextState = appendStateEvent(
+                  {
+                    ...nextState,
+                    lastSeenVersion: currentVersion,
+                    exePath,
+                    exeMtimeMs: stat.mtimeMs,
+                    exeSize: stat.size,
+                    pendingVersion: '',
+                    pendingReason: '',
+                    pendingAttempts: 0,
+                    lastPushedFrom: fromVersion,
+                    lastPushedTo: currentVersion,
+                    updatedAt: new Date().toISOString(),
+                  },
+                  {
+                    type: 'app_update',
+                    fromVersion,
+                    toVersion: currentVersion,
+                    summary: `客户端已升级 v${fromVersion} → v${currentVersion}`,
+                  },
+                );
                 stateDirty = true;
-                selectedReleases = translateReleasesToZh(sliced, exePath, 'hub', {
-                  officialHighlightsByVersion,
-                });
+                selectedReleases = await translateReleasesToZh(
+                  sliced,
+                  exePath,
+                  'hub',
+                  { officialHighlightsByVersion },
+                );
+                appUpdateDetected = true;
                 appUpdated = true;
               } else {
                 const attempts =
@@ -416,9 +544,13 @@ function run() {
                 };
                 stateDirty = true;
                 if (attempts === 1 || sliced.length > 0) {
-                  selectedReleases = translateReleasesToZh(sliced, exePath, 'hub', {
-                    officialHighlightsByVersion,
-                  });
+                  selectedReleases = await translateReleasesToZh(
+                    sliced,
+                    exePath,
+                    'hub',
+                    { officialHighlightsByVersion },
+                  );
+                  appUpdateDetected = true;
                   appUpdated = true;
                 }
               }
@@ -428,16 +560,10 @@ function run() {
       }
     }
 
-    // Respect autoPopup setting for normal (non-simulated) app updates
-    if (appUpdated && !simulateFrom && !settings.autoPopup) {
-      appUpdated = false;
-      selectedReleases = [];
-    }
-
     // 2. Check new official model launches & optional pre-update notice
     let newModels = [];
     if (simulateModel || appUpdated || needsRemoteMetaCheck) {
-      const mRes = checkRemoteMeta({
+      const mRes = await checkRemoteMeta({
         exePath,
         state: nextState,
         settings,
@@ -451,8 +577,24 @@ function run() {
         nextState = { ...nextState, ...mRes.statePatch };
         stateDirty = true;
       }
-      if (!appUpdated && mRes.preUpdateVersion) {
-        const fetched = fetchText(CHANGELOG_MD_URL, exePath);
+      if (newModels.length > 0 && !dryRun) {
+        nextState = appendStateEvent(nextState, {
+          type: 'model_launch',
+          modelIds: newModels.map((m) => m.id),
+          summary: `捕获官网新模型上线：${newModels.map((m) => m.name).join('、')}`,
+        });
+        stateDirty = true;
+      }
+
+      const guard = evaluateAutoPopupGuard({
+        appUpdateDetected,
+        simulateFrom,
+        settings,
+        preUpdateVersion: mRes.preUpdateVersion,
+      });
+
+      if (guard.shouldTriggerPreUpdate) {
+        const fetched = await fetchText(CHANGELOG_MD_URL, exePath);
         if (fetched.ok) {
           writeDocsCache({ changelogMd: fetched.text, changelogAt: now });
           const allReleases = parseChangelogSection(fetched.text, 'hub');
@@ -462,7 +604,7 @@ function run() {
             mRes.preUpdateVersion,
           ).slice(0, MAX_RELEASES_PER_PUSH);
           if (matched.length > 0) {
-            selectedReleases = translateReleasesToZh(matched, exePath, 'hub');
+            selectedReleases = await translateReleasesToZh(matched, exePath, 'hub');
             fromVersion = currentLocalVersion;
             toVersion = mRes.preUpdateVersion;
             totalMatched = matched.length;
@@ -475,7 +617,7 @@ function run() {
     }
 
     // 3. Independent proxy patch loss alert right after an exe update
-    const proxyHealth = checkProxyPatchHealth(exePath);
+    const proxyHealth = await checkProxyPatchHealth(exePath);
     const exeSig = `${stat.mtimeMs}:${stat.size}`;
     if (
       !appUpdated &&
@@ -485,7 +627,14 @@ function run() {
       state.lastProxyAlertExeSig !== exeSig
     ) {
       proxyAlert = true;
-      nextState = { ...nextState, lastProxyAlertExeSig: exeSig };
+      nextState = appendStateEvent(
+        { ...nextState, lastProxyAlertExeSig: exeSig },
+        {
+          type: 'proxy_alert',
+          status: proxyHealth.status,
+          summary: `客户端更新后检测到代理补丁异常：${proxyHealth.summary}`,
+        },
+      );
       stateDirty = true;
     }
 
@@ -493,7 +642,12 @@ function run() {
       writeState(nextState);
     }
 
-    if (!appUpdated && !preUpdateTriggered && !proxyAlert && newModels.length === 0) {
+    if (
+      !appUpdated &&
+      !preUpdateTriggered &&
+      !proxyAlert &&
+      newModels.length === 0
+    ) {
       return;
     }
 
@@ -525,12 +679,7 @@ function run() {
     };
 
     const dataPath = getPopupDataPath();
-    fs.mkdirSync(path.dirname(dataPath), { recursive: true });
-    fs.writeFileSync(
-      dataPath,
-      JSON.stringify(dataPayload, null, 2) + '\n',
-      'utf8',
-    );
+    writeJsonAtomic(dataPath, dataPayload, { indent: 2 });
 
     releaseLock(lockPath);
     lockReleased = true;
@@ -538,9 +687,9 @@ function run() {
     let mode = 'rendered-only';
     if (!flags['no-open']) {
       mode =
-        viaTask && triggerDetachedOpenTask()
+        viaTask && (await triggerDetachedOpenTask())
           ? 'wpf-toast-task'
-          : openNativeToastPopup(dataPath);
+          : await openNativeToastPopup(dataPath);
     }
 
     if (flags.verbose || simulateFrom || simulateModel || flags['no-open']) {
@@ -567,4 +716,13 @@ function run() {
   }
 }
 
-run();
+const isDirectRun =
+  process.argv[1] &&
+  path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
+
+if (isDirectRun) {
+  run().catch((err) => {
+    console.error(String(err?.stack || err));
+    process.exit(1);
+  });
+}

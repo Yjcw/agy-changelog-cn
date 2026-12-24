@@ -14,7 +14,10 @@ Add-Type -AssemblyName WindowsBase
 
 Add-Type -TypeDefinition @"
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
 
 public static class AgyWin32 {
     [StructLayout(LayoutKind.Sequential)]
@@ -23,6 +26,20 @@ public static class AgyWin32 {
         public int Top;
         public int Right;
         public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
     }
 
     public delegate void WinEventDelegate(
@@ -36,6 +53,8 @@ public static class AgyWin32 {
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_ASYNCWINDOWPOS = 0x4000;
+    public const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
+    public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
 
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -62,18 +81,24 @@ public static class AgyWin32 {
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
     [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("user32.dll")]
     public static extern IntPtr SetWinEventHook(
         uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
         WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
 
     [DllImport("user32.dll")]
     public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct POINT {
-        public int X;
-        public int Y;
-    }
 
     [DllImport("user32.dll")]
     public static extern IntPtr WindowFromPoint(POINT Point);
@@ -90,8 +115,42 @@ public static class AgyWin32 {
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);
 
-    // Sample safe top-titlebar and bottom-left Antigravity chrome pixels (never under bottom-right popup)
-    // and verify WindowFromPoint belongs to Antigravity's PID so overlapping windows never cause false flips.
+    public static double GetScaleForWindow(IntPtr hWnd) {
+        try {
+            if (hWnd != IntPtr.Zero) {
+                uint d = GetDpiForWindow(hWnd);
+                if (d >= 72 && d <= 480) return (double)d / 96.0;
+            }
+        } catch { }
+        return 1.0;
+    }
+
+    public static bool GetMonitorWorkArea(IntPtr hWnd, out RECT workArea) {
+        workArea = new RECT();
+        IntPtr hMon = IntPtr.Zero;
+        if (hWnd != IntPtr.Zero && IsWindow(hWnd)) {
+            hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+        }
+        if (hMon == IntPtr.Zero) {
+            POINT zero; zero.X = 0; zero.Y = 0;
+            hMon = MonitorFromPoint(zero, MONITOR_DEFAULTTOPRIMARY);
+        }
+        if (hMon == IntPtr.Zero) return false;
+        MONITORINFO mi = new MONITORINFO();
+        mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+        if (!GetMonitorInfo(hMon, ref mi)) return false;
+        workArea = mi.rcWork;
+        return (workArea.Right > workArea.Left && workArea.Bottom > workArea.Top);
+    }
+
+    private static int ClampInt(int val, int minVal, int maxVal) {
+        if (val < minVal) return minVal;
+        if (val > maxVal) return maxVal;
+        return val;
+    }
+
+    // DPI-aware sampling of Antigravity top-titlebar and bottom-left chrome pixels.
+    // Verifies WindowFromPoint belongs to Antigravity's PID so overlapping windows never cause false flips.
     public static int DetectWindowThemeDark(IntPtr hWnd) {
         if (hWnd == IntPtr.Zero || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return -1;
         RECT r;
@@ -104,15 +163,27 @@ public static class AgyWin32 {
         GetWindowThreadProcessId(hWnd, out agyPid);
         if (agyPid == 0) return -1;
 
+        double scale = GetScaleForWindow(hWnd);
+        int dx1 = Math.Max(8, (int)Math.Round(24.0 * scale));
+        int dx2 = Math.Max(24, (int)Math.Round(96.0 * scale));
+        int dxRight = Math.Max(140, (int)Math.Round(190.0 * scale));
+        int dyTop = Math.Max(8, (int)Math.Round(16.0 * scale));
+        int dyBot = Math.Max(12, (int)Math.Round(24.0 * scale));
+
+        int minX = r.Left + 4;
+        int maxX = r.Right - 4;
+        int minY = r.Top + 4;
+        int maxY = r.Bottom - 4;
+
         IntPtr hdc = GetDC(IntPtr.Zero);
         if (hdc == IntPtr.Zero) return -1;
         try {
             int[,] pts = new int[,] {
-                { r.Left + 24, r.Top + 16 },
-                { r.Left + 96, r.Top + 16 },
-                { r.Left + w / 2, r.Top + 16 },
-                { r.Right - 190, r.Top + 16 },
-                { r.Left + 24, r.Bottom - 24 }
+                { ClampInt(r.Left + dx1, minX, maxX),       ClampInt(r.Top + dyTop, minY, maxY) },
+                { ClampInt(r.Left + dx2, minX, maxX),       ClampInt(r.Top + dyTop, minY, maxY) },
+                { ClampInt(r.Left + w / 2, minX, maxX),     ClampInt(r.Top + dyTop, minY, maxY) },
+                { ClampInt(r.Right - dxRight, minX, maxX),  ClampInt(r.Top + dyTop, minY, maxY) },
+                { ClampInt(r.Left + dx1, minX, maxX),       ClampInt(r.Bottom - dyBot, minY, maxY) }
             };
             double[] lums = new double[pts.GetLength(0)];
             int valid = 0;
@@ -143,36 +214,96 @@ public static class AgyWin32 {
     }
 }
 
+public sealed class AgyProcessResult {
+    public int ExitCode;
+    public string Stdout;
+    public string Stderr;
+    public bool TimedOut;
+    public string Error;
+}
+
+public static class AgyProcessRunner {
+    // Fully asynchronous background execution with concurrent stdout/stderr draining (zero UI block, zero pipe deadlock).
+    public static Task<AgyProcessResult> RunAsync(string fileName, string arguments, int timeoutMs) {
+        return Task.Run(() => {
+            var res = new AgyProcessResult { ExitCode = -1, Stdout = "", Stderr = "", TimedOut = false, Error = "" };
+            Process proc = null;
+            try {
+                var psi = new ProcessStartInfo {
+                    FileName = fileName,
+                    Arguments = arguments,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                proc = Process.Start(psi);
+                if (proc == null) {
+                    res.Error = "无法启动子进程";
+                    return res;
+                }
+                var outTask = proc.StandardOutput.ReadToEndAsync();
+                var errTask = proc.StandardError.ReadToEndAsync();
+
+                bool exited = proc.WaitForExit(timeoutMs);
+                if (!exited) {
+                    res.TimedOut = true;
+                    try { proc.Kill(); } catch { }
+                    res.Error = "执行超时";
+                } else {
+                    res.ExitCode = proc.ExitCode;
+                }
+
+                try { Task.WaitAll(new Task[] { outTask, errTask }, 2000); } catch { }
+                if (outTask.IsCompleted && !outTask.IsFaulted) res.Stdout = outTask.Result ?? "";
+                if (errTask.IsCompleted && !errTask.IsFaulted) res.Stderr = errTask.Result ?? "";
+            } catch (Exception ex) {
+                res.Error = ex.Message;
+            } finally {
+                if (proc != null) {
+                    try { proc.Dispose(); } catch { }
+                }
+            }
+            return res;
+        });
+    }
+}
+
 public sealed class AgyPositionTracker : IDisposable {
     private IntPtr _agyHwnd;
     private IntPtr _myHwnd;
     private IntPtr _hook;
     private AgyWin32.WinEventDelegate _cb;
     public volatile bool IsDragging = false;
-    public int InsetRightPx = 16;
-    public int InsetBottomPx = 16;
+    public double InsetRightDip = 14.0;
+    public double InsetBottomDip = 14.0;
 
-    public void Attach(IntPtr agyHwnd, IntPtr myHwnd, int insetRightPx, int insetBottomPx) {
+    public void Attach(IntPtr agyHwnd, IntPtr myHwnd, double insetRightDip, double insetBottomDip) {
+        Dispose();
         _agyHwnd = agyHwnd;
         _myHwnd = myHwnd;
-        InsetRightPx = insetRightPx;
-        InsetBottomPx = insetBottomPx;
-        if (_agyHwnd == IntPtr.Zero || _myHwnd == IntPtr.Zero) return;
+        InsetRightDip = insetRightDip;
+        InsetBottomDip = insetBottomDip;
+        if (_myHwnd == IntPtr.Zero) return;
 
-        uint pid;
-        AgyWin32.GetWindowThreadProcessId(_agyHwnd, out pid);
-        if (pid == 0) return;
-
-        _cb = new AgyWin32.WinEventDelegate(OnLocationChanged);
-        _hook = AgyWin32.SetWinEventHook(
-            AgyWin32.EVENT_OBJECT_LOCATIONCHANGE,
-            AgyWin32.EVENT_OBJECT_LOCATIONCHANGE,
-            IntPtr.Zero,
-            _cb,
-            pid,
-            0,
-            AgyWin32.WINEVENT_OUTOFCONTEXT | AgyWin32.WINEVENT_SKIPOWNPROCESS
-        );
+        if (_agyHwnd != IntPtr.Zero && AgyWin32.IsWindow(_agyHwnd)) {
+            uint pid;
+            AgyWin32.GetWindowThreadProcessId(_agyHwnd, out pid);
+            if (pid != 0) {
+                _cb = new AgyWin32.WinEventDelegate(OnLocationChanged);
+                _hook = AgyWin32.SetWinEventHook(
+                    AgyWin32.EVENT_OBJECT_LOCATIONCHANGE,
+                    AgyWin32.EVENT_OBJECT_LOCATIONCHANGE,
+                    IntPtr.Zero,
+                    _cb,
+                    pid,
+                    0,
+                    AgyWin32.WINEVENT_OUTOFCONTEXT | AgyWin32.WINEVENT_SKIPOWNPROCESS
+                );
+            }
+        }
         SyncNow();
     }
 
@@ -181,26 +312,55 @@ public sealed class AgyPositionTracker : IDisposable {
         AgyWin32.RECT ar, mr;
         if (!AgyWin32.GetWindowRect(_agyHwnd, out ar)) return;
         if (!AgyWin32.GetWindowRect(_myHwnd, out mr)) return;
-        InsetRightPx = ar.Right - mr.Right;
-        InsetBottomPx = ar.Bottom - mr.Bottom;
+        double scale = AgyWin32.GetScaleForWindow(_myHwnd);
+        if (scale <= 0) scale = 1.0;
+        InsetRightDip = (ar.Right - mr.Right) / scale;
+        InsetBottomDip = (ar.Bottom - mr.Bottom) / scale;
     }
 
     public void SyncNow() {
-        if (IsDragging || _agyHwnd == IntPtr.Zero || _myHwnd == IntPtr.Zero) return;
-        if (!AgyWin32.IsWindow(_agyHwnd) || AgyWin32.IsIconic(_agyHwnd)) return;
+        if (IsDragging || _myHwnd == IntPtr.Zero) return;
 
-        AgyWin32.RECT ar, mr;
-        if (!AgyWin32.GetWindowRect(_agyHwnd, out ar)) return;
-        if (ar.Right < -10000 || ar.Bottom < -10000) return; // Windows minimized sentinel
+        AgyWin32.RECT mr;
         if (!AgyWin32.GetWindowRect(_myHwnd, out mr)) return;
-
         int mw = mr.Right - mr.Left;
         int mh = mr.Bottom - mr.Top;
         if (mw <= 0 || mh <= 0) return;
 
-        // Stay rigidly anchored to Antigravity's corner even when the main window is dragged partially off-screen
-        int targetX = ar.Right - InsetRightPx - mw;
-        int targetY = ar.Bottom - InsetBottomPx - mh;
+        double scale = AgyWin32.GetScaleForWindow(_myHwnd);
+        int insetRightPx = (int)Math.Round(InsetRightDip * scale);
+        int insetBottomPx = (int)Math.Round(InsetBottomDip * scale);
+
+        int targetX;
+        int targetY;
+
+        bool hasValidOwner = (_agyHwnd != IntPtr.Zero && AgyWin32.IsWindow(_agyHwnd) && !AgyWin32.IsIconic(_agyHwnd));
+        AgyWin32.RECT ar = new AgyWin32.RECT();
+        if (hasValidOwner && AgyWin32.GetWindowRect(_agyHwnd, out ar) && ar.Right > -10000 && ar.Bottom > -10000) {
+            // Stay glued 1:1 to Antigravity's bottom-right corner without clamping to screen edges
+            // so dragging the main window partially off-screen never snags the floating toast.
+            targetX = ar.Right - insetRightPx - mw;
+            targetY = ar.Bottom - insetBottomPx - mh;
+        } else {
+            AgyWin32.RECT fallbackWa;
+            if (!AgyWin32.GetMonitorWorkArea(_myHwnd, out fallbackWa)) return;
+            targetX = fallbackWa.Right - insetRightPx - mw;
+            targetY = fallbackWa.Bottom - insetBottomPx - mh;
+            int waW = fallbackWa.Right - fallbackWa.Left;
+            int waH = fallbackWa.Bottom - fallbackWa.Top;
+            if (mw <= waW) {
+                if (targetX < fallbackWa.Left) targetX = fallbackWa.Left;
+                if (targetX + mw > fallbackWa.Right) targetX = fallbackWa.Right - mw;
+            } else {
+                targetX = fallbackWa.Left;
+            }
+            if (mh <= waH) {
+                if (targetY < fallbackWa.Top) targetY = fallbackWa.Top;
+                if (targetY + mh > fallbackWa.Bottom) targetY = fallbackWa.Bottom - mh;
+            } else {
+                targetY = fallbackWa.Top;
+            }
+        }
 
         if (targetX != mr.Left || targetY != mr.Top) {
             AgyWin32.SetWindowPos(
@@ -227,20 +387,42 @@ public sealed class AgyPositionTracker : IDisposable {
 }
 "@ -ErrorAction SilentlyContinue
 
-$jsonRaw = [System.IO.File]::ReadAllText($DataPath, [System.Text.Encoding]::UTF8)
-$data = $jsonRaw | ConvertFrom-Json
+function Read-PopupJson([string]$path) {
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            if (-not (Test-Path -LiteralPath $path)) { return $null }
+            $raw = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                return ($raw | ConvertFrom-Json)
+            }
+        } catch {
+            Start-Sleep -Milliseconds 35
+        }
+    }
+    return $null
+}
 
-# Singleton mutex so only one floating toast exists at a time
+$data = Read-PopupJson $DataPath
+if ($null -eq $data) { exit 0 }
+
+# Singleton mutex + named EventWaitHandle so secondary triggers refresh the existing floating toast & reset countdown
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\AntigravityChangelogToastWindow', [ref]$createdNew)
-if (-not $createdNew) { exit 0 }
+if (-not $createdNew) {
+    try {
+        $sigEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\AntigravityChangelogToastRefresh')
+        [void]$sigEvent.Set()
+        $sigEvent.Dispose()
+    } catch { }
+    try { $mutex.Dispose() } catch { }
+    exit 0
+}
 
+$refreshEvent = $null
 $tracker = $null
 try {
-    $releases = @($data.releases)
-    $newModels = @()
-    if ($data.newModels) { $newModels = @($data.newModels) }
-    $proxyHealth = $data.proxyHealth
+    $refreshEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\AntigravityChangelogToastRefresh')
+
     # Pin core script strictly to this plugin's own scripts directory (never trust arbitrary paths from JSON)
     $coreScriptPath = Join-Path $PSScriptRoot 'changelog-core.mjs'
     $nodeExePath = if ($data.nodeExePath -and ([string]$data.nodeExePath -match '(?i)node\.exe$') -and (Test-Path -LiteralPath ([string]$data.nodeExePath))) {
@@ -249,61 +431,69 @@ try {
         $nc = Get-Command node -ErrorAction SilentlyContinue
         if ($nc) { $nc.Source } elseif (Test-Path 'C:\Program Files\nodejs\node.exe') { 'C:\Program Files\nodejs\node.exe' } else { 'node' }
     }
+
     function Open-SafeHttpsUrl([string]$u) {
-        if ($u -and ($u -match '^https://[^\s"<>]+$')) {
-            Start-Process $u
-        }
+        if (-not $u) { return }
+        [Uri]$parsed = $null
+        if (-not [Uri]::TryCreate($u.Trim(), [UriKind]::Absolute, [ref]$parsed)) { return }
+        if ($parsed.Scheme -ne 'https') { return }
+        $hostName = $parsed.Host.ToLowerInvariant()
+        $allowed = (
+            $hostName -eq 'antigravity.google' -or
+            $hostName.EndsWith('.antigravity.google') -or
+            $hostName -eq 'blog.google' -or
+            $hostName.EndsWith('.blog.google') -or
+            $hostName -eq 'deepmind.google' -or
+            $hostName.EndsWith('.deepmind.google') -or
+            $hostName -eq 'ai.google.dev' -or
+            $hostName.EndsWith('.google.com') -or
+            $hostName.EndsWith('.googleblog.com') -or
+            $hostName -eq 'github.com'
+        )
+        if (-not $allowed) { return }
+        try { Start-Process $parsed.AbsoluteUri } catch { }
     }
-    $kind = if ($data.kind) { [string]$data.kind } else { 'app_update' }
-
-    $impTotal = 0
-    $fixTotal = 0
-    foreach ($r in $releases) {
-        if ($r.improvements) { $impTotal += @($r.improvements).Count }
-        if ($r.fixes) { $fixTotal += @($r.fixes).Count }
-    }
-
-    $fromVer = [string]$data.fromVersion
-    $toVer = [string]$data.toVersion
-    $rangeText = "v$fromVer → v$toVer"
-
-    if ($kind -eq 'proxy_alert') {
-        $titleText = '检测到代理补丁缺失'
-        $subText = if ($proxyHealth -and $proxyHealth.summary) { [string]$proxyHealth.summary } else { '客户端更新后 version.dll 或 config.json 异常，建议立即修复' }
-    } elseif ($kind -eq 'pre_update') {
-        $titleText = "官网已发布新版本 v$toVer"
-        $subText = "本机当前 v$fromVer · 点击抢先预览中文更新摘要"
-    } elseif ($kind -eq 'model_launch' -and $newModels.Count -gt 0) {
-        $firstM = $newModels[0]
-        $titleText = "新模型上线 · $($firstM.name)"
-        $subText = if ($newModels.Count -gt 1) { "官网共发布 $($newModels.Count) 个新模型（$($firstM.date)）" } else { "发布日期：$($firstM.date) · 点击查看中文介绍" }
-    } elseif ($kind -eq 'combined' -and $newModels.Count -gt 0) {
-        $titleText = "Antigravity 更新至 v$toVer + 新模型上线"
-        $subText = "$rangeText · 新模型 $($newModels[0].name)"
-    } else {
-        $titleText = "Antigravity 已更新至 v$toVer"
-        if ($releases.Count -eq 0) {
-            $subText = "官网暂未同步 v$toVer 日志，同步后自动提醒"
-        } else {
-            $parts = @()
-            if ($impTotal -gt 0) { $parts += "+$impTotal 项改进" }
-            if ($fixTotal -gt 0) { $parts += "$fixTotal 项修复" }
-            $statStr = if ($parts.Count -gt 0) { $parts -join ' · ' } else { "$($releases.Count) 个版本变更" }
-            $subText = "$rangeText · $statStr"
-        }
-    }
-
-    $proxyNeedsRepair = ($proxyHealth -and $proxyHealth.supported -and $proxyHealth.needsRepair)
-    $proxyBannerText = if ($proxyNeedsRepair) { "⚠ 检测到代理补丁异常：$($proxyHealth.summary)" } else { '' }
 
     function Find-AntigravityHwnd {
         try {
-            $procs = Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }
-            foreach ($p in $procs) {
-                if ([AgyWin32]::IsWindow($p.MainWindowHandle) -and [AgyWin32]::IsWindowVisible($p.MainWindowHandle)) {
-                    return $p.MainWindowHandle
+            $procs = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
+            if ($procs.Count -eq 0) { return [IntPtr]::Zero }
+
+            $pidSet = @{}
+            foreach ($p in $procs) { $pidSet[[uint32]$p.Id] = $true }
+
+            # Priority 1: foreground Antigravity window
+            $fg = [AgyWin32]::GetForegroundWindow()
+            if ($fg -ne [IntPtr]::Zero -and [AgyWin32]::IsWindow($fg) -and [AgyWin32]::IsWindowVisible($fg) -and -not [AgyWin32]::IsIconic($fg)) {
+                [uint32]$fgPid = 0
+                [void][AgyWin32]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+                if ($pidSet.ContainsKey($fgPid)) {
+                    $fgRect = New-Object AgyWin32+RECT
+                    if ([AgyWin32]::GetWindowRect($fg, [ref]$fgRect) -and (($fgRect.Right - $fgRect.Left) -ge 300) -and (($fgRect.Bottom - $fgRect.Top) -ge 200)) {
+                        return $fg
+                    }
                 }
             }
+
+            # Priority 2: largest visible non-minimized Antigravity main window
+            $bestHwnd = [IntPtr]::Zero
+            $bestArea = [long]-1
+            foreach ($p in $procs) {
+                $h = $p.MainWindowHandle
+                if ($h -eq [IntPtr]::Zero) { continue }
+                if (-not [AgyWin32]::IsWindow($h) -or -not [AgyWin32]::IsWindowVisible($h)) { continue }
+                $iconic = [AgyWin32]::IsIconic($h)
+                $rect = New-Object AgyWin32+RECT
+                $area = [long]0
+                if (-not $iconic -and [AgyWin32]::GetWindowRect($h, [ref]$rect)) {
+                    $area = [long][Math]::Max(0, $rect.Right - $rect.Left) * [long][Math]::Max(0, $rect.Bottom - $rect.Top)
+                }
+                if ($area -gt $bestArea) {
+                    $bestArea = $area
+                    $bestHwnd = $h
+                }
+            }
+            return $bestHwnd
         } catch { }
         return [IntPtr]::Zero
     }
@@ -337,7 +527,7 @@ try {
                 Divider     = '#FF2E343D'
                 Text        = '#FFD7DAE0'
                 Muted       = '#FFA2A9B4'
-                Subtle      = '#FF7D8590'
+                Subtle      = '#FF8B949E'
                 Accent      = '#FF5AA2FF'
                 Dot         = '#FF5AA2FF'
                 BtnBg       = '#FF5AA2FF'
@@ -356,6 +546,7 @@ try {
                 FixFg       = '#FFF5B454'
                 ScrollThumb = '#FF454C58'
                 ScrollHover = '#FF5C6575'
+                FocusRing   = '#FF7CC4FF'
                 ShadowOp    = '0.45'
             }
         } else {
@@ -366,11 +557,11 @@ try {
                 Divider     = '#FFE3E6EA'
                 Text        = '#FF1F2328'
                 Muted       = '#FF59636E'
-                Subtle      = '#FF818B98'
-                Accent      = '#FF2A78D6'
-                Dot         = '#FF2A78D6'
-                BtnBg       = '#FF2A78D6'
-                BtnHover    = '#FF2366B8'
+                Subtle      = '#FF57606A'
+                Accent      = '#FF1D4ED8'
+                Dot         = '#FF1D4ED8'
+                BtnBg       = '#FF1D4ED8'
+                BtnHover    = '#FF1E40AF'
                 BtnFg       = '#FFFFFFFF'
                 SubBtnBg    = '#FFEEF0F3'
                 SubBtnHover = '#FFE3E6EA'
@@ -385,19 +576,20 @@ try {
                 FixFg       = '#FFB45309'
                 ScrollThumb = '#FFC5CCD6'
                 ScrollHover = '#FF9AA4B2'
+                FocusRing   = '#FF1D4ED8'
                 ShadowOp    = '0.18'
             }
         }
         $snapMatches = ($snap -and (($dark -and $snap.theme -eq 'dark') -or ((-not $dark) -and $snap.theme -eq 'light')))
         if ($snapMatches -and $snap.variables) {
             $v = $snap.variables
-            if ($v.'--color-background-primary')   { $pal.Bg      = Pick-Hex $v.'--color-background-primary'   $pal.Bg }
-            if ($v.'--color-background-secondary') { $pal.Card    = Pick-Hex $v.'--color-background-secondary' $pal.Card }
-            if ($v.'--color-background-tertiary')  { $pal.SubBtnBg= Pick-Hex $v.'--color-background-tertiary'  $pal.SubBtnBg }
-            if ($v.'--color-border-primary')       { $pal.Border  = Pick-Hex $v.'--color-border-primary'       $pal.Border }
-            if ($v.'--color-text-primary')         { $pal.Text    = Pick-Hex $v.'--color-text-primary'         $pal.Text }
-            if ($v.'--color-text-secondary')       { $pal.Muted   = Pick-Hex $v.'--color-text-secondary'       $pal.Muted }
-            if ($v.'--color-text-tertiary')        { $pal.Subtle  = Pick-Hex $v.'--color-text-tertiary'        $pal.Subtle }
+            if ($v.'--color-background-primary')   { $pal.Bg       = Pick-Hex $v.'--color-background-primary'   $pal.Bg }
+            if ($v.'--color-background-secondary') { $pal.Card     = Pick-Hex $v.'--color-background-secondary' $pal.Card }
+            if ($v.'--color-background-tertiary')  { $pal.SubBtnBg = Pick-Hex $v.'--color-background-tertiary'  $pal.SubBtnBg }
+            if ($v.'--color-border-primary')       { $pal.Border   = Pick-Hex $v.'--color-border-primary'       $pal.Border }
+            if ($v.'--color-text-primary')         { $pal.Text     = Pick-Hex $v.'--color-text-primary'         $pal.Text }
+            if ($v.'--color-text-secondary')       { $pal.Muted    = Pick-Hex $v.'--color-text-secondary'       $pal.Muted }
+            if ($v.'--color-text-tertiary')        { $pal.Subtle   = Pick-Hex $v.'--color-text-tertiary'        $pal.Subtle }
         }
         return $pal
     }
@@ -475,6 +667,7 @@ try {
     <SolidColorBrush x:Key="ImpFgBrush" Color="$($C.ImpFg)"/>
     <SolidColorBrush x:Key="ScrollThumbBrush" Color="$($C.ScrollThumb)"/>
     <SolidColorBrush x:Key="ScrollHoverBrush" Color="$($C.ScrollHover)"/>
+    <SolidColorBrush x:Key="FocusRingBrush" Color="$($C.FocusRing)"/>
 
     <Style x:Key="PrimaryBtn" TargetType="Button">
       <Setter Property="Background" Value="{DynamicResource BtnBgBrush}"/>
@@ -486,18 +679,25 @@ try {
       <Setter Property="Padding" Value="14,5"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="7" Padding="{TemplateBinding Padding}">
+            <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="2" CornerRadius="7" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="False"/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource BtnHoverBrush}"/>
               </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource TextBrush}"/>
+              </Trigger>
               <Trigger Property="IsPressed" Value="True">
                 <Setter TargetName="bd" Property="Opacity" Value="0.88"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Opacity" Value="0.55"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -514,15 +714,22 @@ try {
       <Setter Property="Padding" Value="12,5"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="7" Padding="{TemplateBinding Padding}">
+            <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="1.5" CornerRadius="7" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="False"/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource SubBtnHoverBrush}"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource FocusRingBrush}"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Opacity" Value="0.55"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -539,15 +746,19 @@ try {
       <Setter Property="Padding" Value="10,3"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="5" Padding="{TemplateBinding Padding}">
+            <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="1.5" CornerRadius="5" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
                 <Setter TargetName="bd" Property="Opacity" Value="0.88"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource FocusRingBrush}"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -563,15 +774,20 @@ try {
       <Setter Property="FontSize" Value="15"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6">
+            <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="1.5" CornerRadius="6">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-1,0,0"/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource IconHoverBrush}"/>
+                <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource FocusRingBrush}"/>
                 <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
               </Trigger>
             </ControlTemplate.Triggers>
@@ -588,14 +804,24 @@ try {
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <TextBlock x:Name="txt" Text="{TemplateBinding Content}" Foreground="{TemplateBinding Foreground}"
-                       FontFamily="{TemplateBinding FontFamily}" FontSize="{TemplateBinding FontSize}" FontWeight="{TemplateBinding FontWeight}"/>
+            <Border x:Name="bd" BorderBrush="Transparent" BorderThickness="1.5" CornerRadius="4" Padding="3,1">
+              <TextBlock x:Name="txt" Text="{TemplateBinding Content}" Foreground="{TemplateBinding Foreground}"
+                         FontFamily="{TemplateBinding FontFamily}" FontSize="{TemplateBinding FontSize}" FontWeight="{TemplateBinding FontWeight}"/>
+            </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
                 <Setter TargetName="txt" Property="TextDecorations" Value="Underline"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource FocusRingBrush}"/>
+                <Setter TargetName="txt" Property="TextDecorations" Value="Underline"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Opacity" Value="0.5"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -654,7 +880,7 @@ try {
           <Ellipse Grid.Column="0" Width="8" Height="8" Fill="{DynamicResource DotBrush}" VerticalAlignment="Center" Margin="0,0,9,0"/>
           <TextBlock Grid.Column="1" x:Name="ToastTitle" FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"
                      FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-          <Button Grid.Column="2" x:Name="ToastCloseX" Content="×" Style="{StaticResource IconBtn}"/>
+          <Button Grid.Column="2" x:Name="ToastCloseX" Content="×" Style="{StaticResource IconBtn}" ToolTip="关闭提醒"/>
         </Grid>
         <TextBlock x:Name="ToastSub" FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI" FontSize="12"
                    Foreground="{DynamicResource MutedBrush}" Margin="17,4,6,8" TextTrimming="CharacterEllipsis"/>
@@ -673,7 +899,7 @@ try {
         </StackPanel>
       </StackPanel>
 
-      <!-- Stage 2: Expanded Detail Card (2-row spacious header: zero crowding!) -->
+      <!-- Stage 2: Expanded Detail Card -->
       <Grid x:Name="DetailView" Visibility="Collapsed">
         <Grid.RowDefinitions>
           <RowDefinition Height="Auto"/>
@@ -694,7 +920,7 @@ try {
                          FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
               <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                 <Button x:Name="BtnCollapse" Content="收起" Style="{StaticResource SubtleBtn}" MinHeight="26" Padding="10,3" FontSize="12" Margin="8,0,4,0"/>
-                <Button x:Name="DetailCloseX" Content="×" Style="{StaticResource IconBtn}"/>
+                <Button x:Name="DetailCloseX" Content="×" Style="{StaticResource IconBtn}" ToolTip="关闭提醒"/>
               </StackPanel>
             </Grid>
             <Grid Margin="17,8,0,0">
@@ -745,24 +971,24 @@ try {
     $reader = New-Object System.Xml.XmlNodeReader $xaml
     $win = [Windows.Markup.XamlReader]::Load($reader)
 
-    $ToastView     = $win.FindName('ToastView')
-    $DetailView    = $win.FindName('DetailView')
-    $ToastTitle    = $win.FindName('ToastTitle')
-    $ToastSub      = $win.FindName('ToastSub')
-    $DetailTitle   = $win.FindName('DetailTitle')
-    $DetailSub     = $win.FindName('DetailSub')
-    $ReleasesPanel = $win.FindName('ReleasesPanel')
-    $ToastDragBar  = $win.FindName('ToastDragBar')
-    $DetailDragBar = $win.FindName('DetailDragBar')
-    $ToastCloseX   = $win.FindName('ToastCloseX')
-    $DetailCloseX  = $win.FindName('DetailCloseX')
-    $BtnDismiss    = $win.FindName('BtnDismiss')
-    $BtnExpand     = $win.FindName('BtnExpand')
-    $BtnCollapse   = $win.FindName('BtnCollapse')
-    $BtnOpenWeb    = $win.FindName('BtnOpenWeb')
-    $BtnLangZh     = $win.FindName('BtnLangZh')
-    $BtnLangBi     = $win.FindName('BtnLangBi')
-    $BtnLangEn     = $win.FindName('BtnLangEn')
+    $ToastView          = $win.FindName('ToastView')
+    $DetailView         = $win.FindName('DetailView')
+    $ToastTitle         = $win.FindName('ToastTitle')
+    $ToastSub           = $win.FindName('ToastSub')
+    $DetailTitle        = $win.FindName('DetailTitle')
+    $DetailSub          = $win.FindName('DetailSub')
+    $ReleasesPanel      = $win.FindName('ReleasesPanel')
+    $ToastDragBar       = $win.FindName('ToastDragBar')
+    $DetailDragBar      = $win.FindName('DetailDragBar')
+    $ToastCloseX        = $win.FindName('ToastCloseX')
+    $DetailCloseX       = $win.FindName('DetailCloseX')
+    $BtnDismiss         = $win.FindName('BtnDismiss')
+    $BtnExpand          = $win.FindName('BtnExpand')
+    $BtnCollapse        = $win.FindName('BtnCollapse')
+    $BtnOpenWeb         = $win.FindName('BtnOpenWeb')
+    $BtnLangZh          = $win.FindName('BtnLangZh')
+    $BtnLangBi          = $win.FindName('BtnLangBi')
+    $BtnLangEn          = $win.FindName('BtnLangEn')
     $RootSlide          = $win.FindName('RootSlide')
     $RootShadow         = $win.FindName('RootShadow')
     $DetailScroll       = $win.FindName('DetailScroll')
@@ -775,43 +1001,38 @@ try {
     $ProxyStatusText    = $win.FindName('ProxyStatusText')
     $BtnDetailProxy     = $win.FindName('BtnDetailProxy')
 
-    $ToastTitle.Text  = $titleText
-    $ToastSub.Text    = $subText
-    $DetailTitle.Text = $titleText
-    $DetailSub.Text   = if ($kind -eq 'model_launch') { '官网模型发布动态 · 对齐官网简体中文词典' } elseif ($kind -eq 'proxy_alert') { '代理补丁体检 · 客户端更新守护' } else { "$rangeText · 对齐官网简体中文词典" }
-    if ($kind -eq 'proxy_alert' -and $releases.Count -eq 0 -and $newModels.Count -eq 0) {
-        $BtnExpand.Visibility = 'Collapsed'
-    }
+    # Mutable popup state (refreshed when EventWaitHandle signals a new payload)
+    $script:curData = $null
+    $script:releases = @()
+    $script:newModels = @()
+    $script:curProxyHealth = $null
+    $script:kind = 'app_update'
+    $script:fromVer = ''
+    $script:toVer = ''
+    $script:rangeText = ''
+    $script:autoCloseSec = 60
+    $script:dismissRemainingSec = 60
+    $script:isHovered = $false
+    $script:isClosing = $false
+    $script:langMode = 'zh'
+    $script:langUserSet = $false
+    $script:expandedSections = @{}
+    $script:proxyActionRunning = $false
+    $script:proxyTask = $null
+    $script:proxyTaskIsRepair = $false
 
-    # Show top 2 core digest highlights right in Stage 1 compact toast
-    if ($releases.Count -gt 0 -and $releases[0].digest -and $releases[0].digest.items) {
-        $previewLeads = @()
-        foreach ($di in @($releases[0].digest.items)) {
-            $lbl = if ($di.lead) { [string]$di.lead } else { [string]$di.body }
-            if ($lbl) {
-                if ($lbl.Length -gt 24) { $lbl = $lbl.Substring(0, 23) + '…' }
-                $previewLeads += "⚡ [$($di.tag)] $lbl"
-            }
-            if ($previewLeads.Count -ge 2) { break }
-        }
-        if ($previewLeads.Count -gt 0) {
-            $ToastDigestText.Text = ($previewLeads -join "`n")
-            $ToastDigestBox.Visibility = 'Visible'
-        }
-    }
-
-    $script:curProxyHealth = $proxyHealth
     function Update-ProxyUi {
         $C = $script:C
         $ph = $script:curProxyHealth
         if (-not $ph -or -not $ph.supported) {
             $ProxyDot.Fill = New-Brush $C.Subtle
-            $ProxyStatusText.Text = '按 Esc 关闭 · 左侧栏随时翻阅历史'
+            $ProxyStatusText.Text = '点击「×」或聚焦后按 Esc 关闭 · 左侧栏随时翻阅'
             $BtnDetailProxy.Visibility = 'Collapsed'
             $ToastProxyWarn.Visibility = 'Collapsed'
             $BtnToastRepair.Visibility = 'Collapsed'
             return
         }
+        $BtnDetailProxy.Visibility = 'Visible'
         if ($ph.healthy) {
             $ProxyDot.Fill = New-Brush $C.ImpFg
             $ProxyStatusText.Text = [string]$ph.summary
@@ -841,36 +1062,121 @@ try {
         }
     }
 
-    function Invoke-ProxyAction([bool]$repair) {
-        if (-not $coreScriptPath -or -not (Test-Path -LiteralPath $coreScriptPath)) {
-            $ProxyStatusText.Text = '未找到核心体检脚本，请重新加载插件'
+    function Apply-PopupData($payload) {
+        if ($null -eq $payload) { return }
+        $script:curData = $payload
+        $script:releases = if ($payload.releases) { @($payload.releases) } else { @() }
+        $script:newModels = if ($payload.newModels) { @($payload.newModels) } else { @() }
+        $script:curProxyHealth = $payload.proxyHealth
+        $script:kind = if ($payload.kind) { [string]$payload.kind } else { 'app_update' }
+
+        $impTotal = 0
+        $fixTotal = 0
+        foreach ($r in $script:releases) {
+            if ($r.improvements) { $impTotal += @($r.improvements).Count }
+            if ($r.fixes) { $fixTotal += @($r.fixes).Count }
+        }
+
+        $script:fromVer = [string]$payload.fromVersion
+        $script:toVer = [string]$payload.toVersion
+        $script:rangeText = "v$($script:fromVer) → v$($script:toVer)"
+
+        if ($script:kind -eq 'proxy_alert') {
+            $titleText = '检测到代理补丁缺失'
+            $subText = if ($script:curProxyHealth -and $script:curProxyHealth.summary) { [string]$script:curProxyHealth.summary } else { '客户端更新后 version.dll 或 config.json 异常，建议立即修复' }
+        } elseif ($script:kind -eq 'pre_update') {
+            $titleText = "官网已发布新版本 v$($script:toVer)"
+            $subText = "本机当前 v$($script:fromVer) · 点击抢先预览中文更新摘要"
+        } elseif ($script:kind -eq 'model_launch' -and $script:newModels.Count -gt 0) {
+            $firstM = $script:newModels[0]
+            $titleText = "新模型上线 · $($firstM.name)"
+            $subText = if ($script:newModels.Count -gt 1) { "官网共发布 $($script:newModels.Count) 个新模型（$($firstM.date)）" } else { "发布日期：$($firstM.date) · 点击查看中文介绍" }
+        } elseif ($script:kind -eq 'combined' -and $script:newModels.Count -gt 0) {
+            $titleText = "Antigravity 更新至 v$($script:toVer) + 新模型上线"
+            $subText = "$($script:rangeText) · 新模型 $($script:newModels[0].name)"
+        } else {
+            $titleText = "Antigravity 已更新至 v$($script:toVer)"
+            if ($script:releases.Count -eq 0) {
+                $subText = "官网暂未同步 v$($script:toVer) 日志，同步后自动提醒"
+            } else {
+                $parts = @()
+                if ($impTotal -gt 0) { $parts += "+$impTotal 项改进" }
+                if ($fixTotal -gt 0) { $parts += "$fixTotal 项修复" }
+                $statStr = if ($parts.Count -gt 0) { $parts -join ' · ' } else { "$($script:releases.Count) 个版本变更" }
+                $subText = "$($script:rangeText) · $statStr"
+            }
+        }
+
+        $ToastTitle.Text  = $titleText
+        $ToastSub.Text    = $subText
+        $DetailTitle.Text = $titleText
+        $DetailSub.Text   = if ($script:kind -eq 'model_launch') { '官网模型发布动态 · 对齐官网简体中文词典' } elseif ($script:kind -eq 'proxy_alert') { '代理补丁体检 · 客户端更新守护' } else { "$($script:rangeText) · 对齐官网简体中文词典" }
+        if ($script:kind -eq 'proxy_alert' -and $script:releases.Count -eq 0 -and $script:newModels.Count -eq 0) {
+            $BtnExpand.Visibility = 'Collapsed'
+        } else {
+            $BtnExpand.Visibility = 'Visible'
+        }
+
+        # Show top 2 core digest highlights right in Stage 1 compact toast
+        $ToastDigestBox.Visibility = 'Collapsed'
+        $ToastDigestText.Text = ''
+        if ($script:releases.Count -gt 0 -and $script:releases[0].digest -and $script:releases[0].digest.items) {
+            $previewLeads = @()
+            foreach ($di in @($script:releases[0].digest.items)) {
+                $lbl = if ($di.lead) { [string]$di.lead } else { [string]$di.body }
+                if ($lbl) {
+                    if ($lbl.Length -gt 24) { $lbl = $lbl.Substring(0, 23) + '…' }
+                    $previewLeads += "⚡ [$($di.tag)] $lbl"
+                }
+                if ($previewLeads.Count -ge 2) { break }
+            }
+            if ($previewLeads.Count -gt 0) {
+                $ToastDigestText.Text = ($previewLeads -join "`n")
+                $ToastDigestBox.Visibility = 'Visible'
+            }
+        }
+
+        if (-not $script:langUserSet -and $payload.settings -and ($payload.settings.defaultMode -in @('zh', 'bi', 'en'))) {
+            $script:langMode = [string]$payload.settings.defaultMode
+        }
+        if ($payload.settings -and $null -ne $payload.settings.autoCloseSeconds) {
+            $script:autoCloseSec = [Math]::Max(0, [int]$payload.settings.autoCloseSeconds)
+        } else {
+            $script:autoCloseSec = 60
+        }
+        $script:dismissRemainingSec = $script:autoCloseSec
+        Update-ProxyUi
+    }
+
+    # Async background polling timer for proxy check/repair (runs on UI thread without ever blocking it)
+    $proxyPollTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $proxyPollTimer.Interval = [TimeSpan]::FromMilliseconds(80)
+    $proxyPollTimer.Add_Tick({
+        if (-not $script:proxyTask) {
+            $proxyPollTimer.Stop()
+            $script:proxyActionRunning = $false
             return
         }
-        $cmd = if ($repair) { 'proxy-repair' } else { 'proxy-check' }
-        $ProxyStatusText.Text = if ($repair) { '正在执行代理补丁修复...' } else { '正在体检代理补丁...' }
-        $BtnDetailProxy.IsEnabled = $false
-        $BtnToastRepair.IsEnabled = $false
+        if (-not $script:proxyTask.IsCompleted) { return }
+
+        $proxyPollTimer.Stop()
+        $task = $script:proxyTask
+        $repair = $script:proxyTaskIsRepair
+        $script:proxyTask = $null
+        $script:proxyActionRunning = $false
+
         try {
-            # Use explicit UTF-8 StandardOutputEncoding so hidden Task Scheduler (CP936/GBK) never corrupts Chinese JSON
-            $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = $nodeExePath
-            $psi.Arguments = "`"$coreScriptPath`" $cmd"
-            $psi.UseShellExecute = $false
-            $psi.CreateNoWindow = $true
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
-            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-
-            $proc = [System.Diagnostics.Process]::Start($psi)
-            $stdout = $proc.StandardOutput.ReadToEnd()
-            $stderr = $proc.StandardError.ReadToEnd()
-            [void]$proc.WaitForExit(25000)
-
-            $joined = [string]$stdout
-            $joined = $joined.Trim()
+            $res = $task.Result
+            if ($res.TimedOut) {
+                throw '执行超时（超过 25 秒）'
+            }
+            if ($res.Error -and -not $res.Stdout) {
+                throw $res.Error
+            }
+            $joined = ([string]$res.Stdout).Trim()
             if (-not $joined) {
-                throw "无输出 ($($stderr.Trim()))"
+                $errTail = ([string]$res.Stderr).Trim()
+                throw "无输出 ($errTail)"
             }
             $parsed = $joined | ConvertFrom-Json
             $ts = Get-Date -Format 'HH:mm:ss'
@@ -889,15 +1195,42 @@ try {
             $msg = $_.Exception.Message
             if ($msg.Length -gt 48) { $msg = $msg.Substring(0, 48) + '…' }
             $ProxyStatusText.Text = "体检异常：$msg"
+            if ($ToastView.Visibility -eq 'Visible') {
+                $ToastProxyWarnText.Text = "⚠ 体检异常：$msg"
+                $ToastProxyWarn.Visibility = 'Visible'
+            }
         } finally {
             $BtnDetailProxy.IsEnabled = $true
             $BtnToastRepair.IsEnabled = $true
         }
+    })
+
+    function Invoke-ProxyAction([bool]$repair) {
+        if ($script:proxyActionRunning) { return }
+        if (-not $coreScriptPath -or -not (Test-Path -LiteralPath $coreScriptPath)) {
+            $ProxyStatusText.Text = '未找到核心体检脚本，请重新加载插件'
+            if ($ToastView.Visibility -eq 'Visible') {
+                $ToastProxyWarnText.Text = '⚠ 未找到核心体检脚本，请重新加载插件'
+                $ToastProxyWarn.Visibility = 'Visible'
+            }
+            return
+        }
+        $cmd = if ($repair) { 'proxy-repair' } else { 'proxy-check' }
+        $progressMsg = if ($repair) { '正在后台修复代理补丁...' } else { '正在后台体检代理补丁...' }
+        $ProxyStatusText.Text = $progressMsg
+        if ($ToastView.Visibility -eq 'Visible') {
+            $ToastProxyWarnText.Text = $progressMsg
+            $ToastProxyWarn.Visibility = 'Visible'
+        }
+        $BtnDetailProxy.IsEnabled = $false
+        $BtnToastRepair.IsEnabled = $false
+        $script:proxyActionRunning = $true
+        $script:proxyTaskIsRepair = $repair
+        $script:proxyTask = [AgyProcessRunner]::RunAsync($nodeExePath, "`"$coreScriptPath`" $cmd", 25000)
+        $proxyPollTimer.Start()
     }
 
-    Update-ProxyUi
-
-    $script:isClosing = $false
+    Apply-PopupData $data
 
     # Bind Owner to Antigravity.exe so Z-order, Alt+Tab, minimize, and close follow natively
     if ($script:agyHwnd -ne [IntPtr]::Zero) {
@@ -907,10 +1240,10 @@ try {
         $win.Topmost = $true
     }
 
-    # Initial rough placement before HWND exists (tracker snaps exact physical px on SourceInitialized)
+    # Initial rough placement before HWND exists (tracker snaps exact WorkArea-clamped physical px on SourceInitialized)
     $wa = [System.Windows.SystemParameters]::WorkArea
-    $win.Left = $wa.Right - $TOAST_W - 20
-    $win.Top  = $wa.Bottom - 150
+    $win.Left = [Math]::Max($wa.Left, $wa.Right - $TOAST_W - 20)
+    $win.Top  = [Math]::Max($wa.Top, $wa.Bottom - 160)
 
     $tracker = New-Object AgyPositionTracker
 
@@ -928,11 +1261,6 @@ try {
         }
     }
 
-    $defaultMode = 'zh'
-    if ($data.settings -and ($data.settings.defaultMode -in @('zh', 'bi', 'en'))) {
-        $defaultMode = [string]$data.settings.defaultMode
-    }
-    $script:langMode = $defaultMode
     function Update-LangButtons {
         $C = $script:C
         foreach ($pair in @(@($BtnLangZh, 'zh'), @($BtnLangBi, 'bi'), @($BtnLangEn, 'en'))) {
@@ -955,7 +1283,7 @@ try {
         $mode = $script:langMode
 
         # Render new model launches first if present
-        foreach ($m in $newModels) {
+        foreach ($m in $script:newModels) {
             $mCard = New-Object System.Windows.Controls.Border
             $mCard.Background = New-Brush $C.Card
             $mCard.BorderBrush = New-Brush $C.Accent
@@ -999,19 +1327,19 @@ try {
                 $mDate.VerticalAlignment = 'Center'
                 [void]$mRow.Children.Add($mDate)
             }
-            [void]$mhdr.Children.Add($mRow)
-
             $mUrl = if ($m.blogUrl) { [string]$m.blogUrl } else { [string]$m.url }
             if ($mUrl) {
                 $mLink = New-Object System.Windows.Controls.Button
                 $mLink.Content = '官方公告 ↗'
                 $mLink.Style = $win.FindResource('LinkBtn')
                 $mLink.HorizontalAlignment = 'Right'
+                $mLink.Margin = '8,0,0,0'
                 $mLink.Tag = $mUrl
                 $mLink.Add_Click({ param($s, $e) if ($s.Tag) { Open-SafeHttpsUrl ([string]$s.Tag) } })
                 [System.Windows.Controls.DockPanel]::SetDock($mLink, 'Right')
                 [void]$mhdr.Children.Add($mLink)
             }
+            [void]$mhdr.Children.Add($mRow)
             [void]$msp.Children.Add($mhdr)
 
             if ($m.surfaces -and @($m.surfaces).Count -gt 0) {
@@ -1048,9 +1376,9 @@ try {
             [void]$ReleasesPanel.Children.Add($mCard)
         }
 
-        if ($releases.Count -eq 0 -and $newModels.Count -eq 0) {
+        if ($script:releases.Count -eq 0 -and $script:newModels.Count -eq 0) {
             $tb = New-Object System.Windows.Controls.TextBlock
-            $tb.Text = "官网暂未发布 v$toVer 的更新日志条目（官网最新为 v$($data.latestSiteVersion)）。后台将自动重试并在同步后再次提醒。"
+            $tb.Text = "官网暂未发布 v$($script:toVer) 的更新日志条目（官网最新为 v$($script:curData.latestSiteVersion)）。后台将自动重试并在同步后再次提醒。"
             $tb.TextWrapping = 'Wrap'
             $tb.Foreground = New-Brush $C.Muted
             $tb.Margin = '4,8,4,8'
@@ -1059,8 +1387,8 @@ try {
             return
         }
 
-        for ($idx = 0; $idx -lt $releases.Count; $idx++) {
-            $r = $releases[$idx]
+        for ($idx = 0; $idx -lt $script:releases.Count; $idx++) {
+            $r = $script:releases[$idx]
             $card = New-Object System.Windows.Controls.Border
             $card.Background = New-Brush $C.Card
             $card.BorderBrush = New-Brush $C.Divider
@@ -1106,17 +1434,19 @@ try {
                 $srcPill.Child = $srcTxt
                 [void]$verRow.Children.Add($srcPill)
             }
+            if ($r.url) {
+                $linkBtn = New-Object System.Windows.Controls.Button
+                $linkBtn.Content = '官网原文 ↗'
+                $linkBtn.Style = $win.FindResource('LinkBtn')
+                $linkBtn.HorizontalAlignment = 'Right'
+                $linkBtn.VerticalAlignment = 'Center'
+                $linkBtn.Margin = '8,0,0,0'
+                $linkBtn.Tag = [string]$r.url
+                $linkBtn.Add_Click({ param($s, $e) if ($s.Tag) { Open-SafeHttpsUrl ([string]$s.Tag) } })
+                [System.Windows.Controls.DockPanel]::SetDock($linkBtn, 'Right')
+                [void]$hdr.Children.Add($linkBtn)
+            }
             [void]$hdr.Children.Add($verRow)
-
-            $linkBtn = New-Object System.Windows.Controls.Button
-            $linkBtn.Content = '官网原文 ↗'
-            $linkBtn.Style = $win.FindResource('LinkBtn')
-            $linkBtn.HorizontalAlignment = 'Right'
-            $linkBtn.VerticalAlignment = 'Center'
-            $linkBtn.Tag = [string]$r.url
-            $linkBtn.Add_Click({ param($s, $e) if ($s.Tag) { Open-SafeHttpsUrl ([string]$s.Tag) } })
-            [System.Windows.Controls.DockPanel]::SetDock($linkBtn, 'Right')
-            [void]$hdr.Children.Add($linkBtn)
             [void]$sp.Children.Add($hdr)
 
             function Add-TextPair($parent, [string]$zh, [string]$en, [double]$size, [bool]$bold, [string]$fg, [string]$margin) {
@@ -1152,7 +1482,7 @@ try {
                 Add-TextPair $sp ([string]$r.zhHeadline) ([string]$r.headline) 13 $true $C.Text '0,6,0,4'
             }
 
-            # Prominent Highlighted Digest Box (always visible at top of each release card)
+            # Prominent Highlighted Digest Box
             $dg = $r.digest
             if ($dg -and (($dg.items -and @($dg.items).Count -gt 0) -or $dg.tldr)) {
                 $dBox = New-Object System.Windows.Controls.Border
@@ -1167,13 +1497,6 @@ try {
                 $dHdr = New-Object System.Windows.Controls.DockPanel
                 $dHdr.Margin = '0,0,0,5'
 
-                $dTitle = New-Object System.Windows.Controls.TextBlock
-                $dTitle.Text = '⚡ 本版核心变化'
-                $dTitle.FontSize = 12
-                $dTitle.FontWeight = 'Bold'
-                $dTitle.Foreground = New-Brush $C.Accent
-                [void]$dHdr.Children.Add($dTitle)
-
                 $totAll = (@($r.improvements).Count + @($r.fixes).Count + @($r.patches).Count)
                 if ($totAll -gt 0) {
                     $dMeta = New-Object System.Windows.Controls.TextBlock
@@ -1182,9 +1505,17 @@ try {
                     $dMeta.Foreground = New-Brush $C.Subtle
                     $dMeta.HorizontalAlignment = 'Right'
                     $dMeta.VerticalAlignment = 'Center'
+                    $dMeta.Margin = '8,0,0,0'
                     [System.Windows.Controls.DockPanel]::SetDock($dMeta, 'Right')
                     [void]$dHdr.Children.Add($dMeta)
                 }
+
+                $dTitle = New-Object System.Windows.Controls.TextBlock
+                $dTitle.Text = '⚡ 本版核心变化'
+                $dTitle.FontSize = 12
+                $dTitle.FontWeight = 'Bold'
+                $dTitle.Foreground = New-Brush $C.Accent
+                [void]$dHdr.Children.Add($dTitle)
                 [void]$dSp.Children.Add($dHdr)
 
                 if ($dg.tldr -or $dg.tldrEn) {
@@ -1277,11 +1608,12 @@ try {
                 Add-TextPair $sp ([string]$r.zhSummary) ([string]$r.summary) 12 $false $C.Muted '0,0,0,6'
             }
 
-            # Collapsed-by-default Expander for full detailed items
-            function Add-Section($parent, [string]$title, $enArr, $zhArr, [string]$pillBg, [string]$pillFg) {
+            # Expander preserving expanded state across language/theme re-renders
+            function Add-Section($parent, [string]$verKey, [string]$secKey, [string]$title, $enArr, $zhArr, [string]$pillBg, [string]$pillFg) {
                 if (-not $enArr -or @($enArr).Count -eq 0) { return }
                 $arr = @($enArr)
                 $zArr = @($zhArr)
+                $stateKey = "$verKey|$secKey"
 
                 $expBorder = New-Object System.Windows.Controls.Border
                 $expBorder.Background = New-Brush $C.Bg
@@ -1292,10 +1624,13 @@ try {
                 $expBorder.Margin = '0,5,0,0'
 
                 $exp = New-Object System.Windows.Controls.Expander
-                $exp.IsExpanded = $false
+                $exp.Tag = $stateKey
+                $exp.IsExpanded = [bool]($script:expandedSections[$stateKey])
                 $exp.Foreground = New-Brush $C.Muted
                 $exp.FontFamily = 'Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI'
                 $exp.FontSize = 11.5
+                $exp.Add_Expanded({ param($s, $e) if ($s.Tag) { $script:expandedSections[[string]$s.Tag] = $true } })
+                $exp.Add_Collapsed({ param($s, $e) if ($s.Tag) { $script:expandedSections[[string]$s.Tag] = $false } })
 
                 $hdrSp = New-Object System.Windows.Controls.StackPanel
                 $hdrSp.Orientation = 'Horizontal'
@@ -1334,27 +1669,47 @@ try {
                 [void]$parent.Children.Add($expBorder)
             }
 
-            Add-Section $sp '新增与改进' $r.improvements $r.zhImprovements $C.ImpBg $C.ImpFg
-            Add-Section $sp '问题修复' $r.fixes $r.zhFixes $C.FixBg $C.FixFg
-            Add-Section $sp '补丁' $r.patches $r.zhPatches $C.SubBtnBg $C.Subtle
+            Add-Section $sp ([string]$r.version) 'imp' '新增与改进' $r.improvements $r.zhImprovements $C.ImpBg $C.ImpFg
+            Add-Section $sp ([string]$r.version) 'fix' '问题修复' $r.fixes $r.zhFixes $C.FixBg $C.FixFg
+            Add-Section $sp ([string]$r.version) 'patch' '补丁' $r.patches $r.zhPatches $C.SubBtnBg $C.Subtle
 
             $card.Child = $sp
             [void]$ReleasesPanel.Children.Add($card)
         }
     }
 
-    # Auto-dismiss Stage 1 toast according to user preference (0 = never auto-dismiss)
-    $autoCloseSec = 60
-    if ($data.settings -and $null -ne $data.settings.autoCloseSeconds) {
-        $autoCloseSec = [int]$data.settings.autoCloseSeconds
-    }
+    # Auto-dismiss Stage 1 countdown (1s tick so MouseEnter pauses and MouseLeave resumes cleanly)
     $dismissTimer = New-Object System.Windows.Threading.DispatcherTimer
-    if ($autoCloseSec -gt 0) {
-        $dismissTimer.Interval = [TimeSpan]::FromSeconds($autoCloseSec)
-        $dismissTimer.Add_Tick({ $dismissTimer.Stop(); Close-Smooth })
+    $dismissTimer.Interval = [TimeSpan]::FromSeconds(1)
+    $dismissTimer.Add_Tick({
+        if ($script:isClosing -or $script:isHovered -or ($tracker -and $tracker.IsDragging) -or ($DetailView.Visibility -eq 'Visible') -or $script:proxyActionRunning) {
+            return
+        }
+        if ($script:autoCloseSec -le 0) {
+            $dismissTimer.Stop()
+            return
+        }
+        $script:dismissRemainingSec--
+        if ($script:dismissRemainingSec -le 0) {
+            $dismissTimer.Stop()
+            Close-Smooth
+        }
+    })
+    if ($script:autoCloseSec -gt 0) {
         $dismissTimer.Start()
-        $win.Add_MouseEnter({ $dismissTimer.Stop() })
     }
+
+    $win.Add_MouseEnter({
+        $script:isHovered = $true
+        $dismissTimer.Stop()
+    })
+    $win.Add_MouseLeave({
+        $script:isHovered = $false
+        if ($script:autoCloseSec -gt 0 -and -not $script:isClosing -and ($DetailView.Visibility -ne 'Visible') -and -not $script:proxyActionRunning) {
+            if ($script:dismissRemainingSec -lt 5) { $script:dismissRemainingSec = 5 }
+            $dismissTimer.Start()
+        }
+    })
 
     function Apply-LiveTheme([bool]$dark, $snap) {
         $script:isDark = $dark
@@ -1383,6 +1738,7 @@ try {
             ImpFgBrush       = $C.ImpFg
             ScrollThumbBrush = $C.ScrollThumb
             ScrollHoverBrush = $C.ScrollHover
+            FocusRingBrush   = $C.FocusRing
         }
         foreach ($kv in $resMap.GetEnumerator()) {
             $win.Resources[$kv.Key] = New-Brush $kv.Value
@@ -1399,9 +1755,55 @@ try {
         }
     }
 
-    # Fast lightweight lifecycle + theme watcher (150ms native pixel check: <0.1ms/tick, near-instant theme sync)
+    # Lightweight 250ms named EventWaitHandle listener (zero GDI/GPU cost) for single-instance refresh wakeup
+    $refreshTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $refreshTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+    $refreshTimer.Add_Tick({
+        if ($script:isClosing -or $null -eq $refreshEvent) { return }
+        try {
+            if ($refreshEvent.WaitOne(0)) {
+                $fresh = Read-PopupJson $DataPath
+                if ($null -ne $fresh) {
+                    $prevToVer = $script:toVer
+                    $prevKind = $script:kind
+                    Apply-PopupData $fresh
+                    if ($script:toVer -ne $prevToVer -or $script:kind -ne $prevKind) {
+                        $script:expandedSections = @{}
+                    }
+                    if ($script:kind -eq 'proxy_alert' -and $script:releases.Count -eq 0 -and $script:newModels.Count -eq 0 -and $DetailView.Visibility -eq 'Visible') {
+                        $DetailView.Visibility = 'Collapsed'
+                        $ToastView.Visibility = 'Visible'
+                        $win.Width = $TOAST_W
+                        $win.SizeToContent = [System.Windows.SizeToContent]::Height
+                    } elseif ($DetailView.Visibility -eq 'Visible') {
+                        Update-LangButtons
+                        Render-Releases
+                        if ($DetailScroll) { $DetailScroll.ScrollToTop() }
+                    }
+                    $win.UpdateLayout()
+                    $tracker.SyncNow()
+                    try {
+                        $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper $win).Handle
+                        if ($hwnd -ne [IntPtr]::Zero) {
+                            [void][AgyWin32]::ShowWindow($hwnd, 4) # SW_SHOWNOACTIVATE
+                        }
+                        # Clear any HoldEnd Opacity animation before assigning local Opacity
+                        $win.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+                        $win.Opacity = 1.0
+                    } catch { }
+                    if ($script:autoCloseSec -gt 0 -and -not $script:isHovered -and ($DetailView.Visibility -ne 'Visible')) {
+                        $script:dismissRemainingSec = $script:autoCloseSec
+                        $dismissTimer.Start()
+                    }
+                }
+            }
+        } catch { }
+    })
+    $refreshTimer.Start()
+
+    # Lifecycle + theme watcher polled at 900ms (>= 800ms) to avoid excessive GDI GetDC/GetPixel readbacks
     $aliveTimer = New-Object System.Windows.Threading.DispatcherTimer
-    $aliveTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+    $aliveTimer.Interval = [TimeSpan]::FromMilliseconds(900)
     $aliveTimer.Add_Tick({
         if ($script:agyHwnd -ne [IntPtr]::Zero -and -not [AgyWin32]::IsWindow($script:agyHwnd)) {
             $aliveTimer.Stop()
@@ -1447,6 +1849,38 @@ try {
         }
     }
 
+    function Get-ClampedDetailSize {
+        $w = [double]$DETAIL_W
+        $h = [double]$DETAIL_H
+        try {
+            $myHwnd = (New-Object System.Windows.Interop.WindowInteropHelper $win).Handle
+            $anchor = if ($script:agyHwnd -ne [IntPtr]::Zero -and [AgyWin32]::IsWindow($script:agyHwnd)) { $script:agyHwnd } else { $myHwnd }
+            $waRect = New-Object AgyWin32+RECT
+            if ([AgyWin32]::GetMonitorWorkArea($anchor, [ref]$waRect)) {
+                $scaleX = 0.0
+                $scaleY = 0.0
+                try {
+                    $ps = [System.Windows.PresentationSource]::FromVisual($win)
+                    if ($ps -and $ps.CompositionTarget) {
+                        $scaleX = [double]$ps.CompositionTarget.TransformToDevice.M11
+                        $scaleY = [double]$ps.CompositionTarget.TransformToDevice.M22
+                    }
+                } catch { }
+                if ($scaleX -le 0 -or $scaleY -le 0) {
+                    $fallbackScale = [AgyWin32]::GetScaleForWindow($myHwnd)
+                    if ($fallbackScale -le 0) { $fallbackScale = 1.0 }
+                    $scaleX = $fallbackScale
+                    $scaleY = $fallbackScale
+                }
+                $maxW = (($waRect.Right - $waRect.Left) / $scaleX) - 16.0
+                $maxH = (($waRect.Bottom - $waRect.Top) / $scaleY) - 16.0
+                $w = [Math]::Min($w, [Math]::Max(340.0, $maxW))
+                $h = [Math]::Min($h, [Math]::Max(300.0, $maxH))
+            }
+        } catch { }
+        return @($w, $h)
+    }
+
     $BtnExpand.Add_Click({
         $dismissTimer.Stop()
         $win.SizeToContent = [System.Windows.SizeToContent]::Manual
@@ -1454,8 +1888,9 @@ try {
         $DetailView.Visibility = 'Visible'
         Update-LangButtons
         Render-Releases
-        $win.Width = $DETAIL_W
-        $win.Height = $DETAIL_H
+        $dims = Get-ClampedDetailSize
+        $win.Width = $dims[0]
+        $win.Height = $dims[1]
         $win.UpdateLayout()
         $tracker.SyncNow()
     })
@@ -1467,11 +1902,15 @@ try {
         $win.SizeToContent = [System.Windows.SizeToContent]::Height
         $win.UpdateLayout()
         $tracker.SyncNow()
+        if ($script:autoCloseSec -gt 0 -and -not $script:isHovered -and -not $script:isClosing) {
+            if ($script:dismissRemainingSec -lt 8) { $script:dismissRemainingSec = 8 }
+            $dismissTimer.Start()
+        }
     })
 
-    $BtnLangZh.Add_Click({ $script:langMode = 'zh'; Update-LangButtons; Render-Releases })
-    $BtnLangBi.Add_Click({ $script:langMode = 'bi'; Update-LangButtons; Render-Releases })
-    $BtnLangEn.Add_Click({ $script:langMode = 'en'; Update-LangButtons; Render-Releases })
+    $BtnLangZh.Add_Click({ $script:langUserSet = $true; $script:langMode = 'zh'; Update-LangButtons; Render-Releases })
+    $BtnLangBi.Add_Click({ $script:langUserSet = $true; $script:langMode = 'bi'; Update-LangButtons; Render-Releases })
+    $BtnLangEn.Add_Click({ $script:langUserSet = $true; $script:langMode = 'en'; Update-LangButtons; Render-Releases })
 
     $BtnDismiss.Add_Click({ Close-Smooth })
     $ToastCloseX.Add_Click({ Close-Smooth })
@@ -1491,20 +1930,20 @@ try {
         if ($e.Key -eq [System.Windows.Input.Key]::Escape) { Close-Smooth }
     })
 
+    $win.Add_Closed({
+        try { $dismissTimer.Stop() } catch { }
+        try { $aliveTimer.Stop() } catch { }
+        try { $refreshTimer.Stop() } catch { }
+        try { $proxyPollTimer.Stop() } catch { }
+    })
+
     $logFile = Join-Path (Split-Path -Parent $DataPath) 'toast-debug.log'
 
     # Attach native C# WinEventHook immediately when HWND is created
     $win.Add_SourceInitialized({
         try {
             $myHwnd = (New-Object System.Windows.Interop.WindowInteropHelper $win).Handle
-            $dpi = 96.0
-            try {
-                $d = [AgyWin32]::GetDpiForWindow($myHwnd)
-                if ($d -gt 0) { $dpi = [double]$d }
-            } catch { }
-            $scale = $dpi / 96.0
-            $insetPx = [int][Math]::Round(14.0 * $scale)
-            $tracker.Attach($script:agyHwnd, $myHwnd, $insetPx, $insetPx)
+            $tracker.Attach($script:agyHwnd, $myHwnd, 14.0, 14.0)
         } catch { }
     })
 
@@ -1527,6 +1966,12 @@ try {
 
             $fade = New-Object System.Windows.Media.Animation.DoubleAnimation(0.0, 1.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(160)))
             $fade.EasingFunction = $ease
+            $fade.Add_Completed({
+                try {
+                    $win.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+                    $win.Opacity = 1.0
+                } catch { }
+            })
             $win.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fade)
 
             $slide = New-Object System.Windows.Media.Animation.DoubleAnimation(10.0, 0.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(180)))
@@ -1554,6 +1999,7 @@ try {
     } catch { }
 } finally {
     if ($tracker) { try { $tracker.Dispose() } catch { } }
+    if ($refreshEvent) { try { $refreshEvent.Dispose() } catch { } }
     try { $mutex.ReleaseMutex() } catch { }
     $mutex.Dispose()
 }

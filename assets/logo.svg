@@ -1,16 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#2563EB"/>
+    <linearGradient id="cardBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="55%" stop-color="#0284C7"/>
       <stop offset="100%" stop-color="#0EA5E9"/>
     </linearGradient>
+    <linearGradient id="badgeBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
   </defs>
-  <rect x="14" y="14" width="100" height="100" rx="22" fill="url(#bg)"/>
-  <rect x="30" y="30" width="52" height="66" rx="8" fill="#FFFFFF" fill-opacity="0.96"/>
-  <rect x="39" y="43" width="34" height="6" rx="3" fill="#2563EB"/>
-  <rect x="39" y="56" width="28" height="5" rx="2.5" fill="#64748B"/>
-  <rect x="39" y="67" width="32" height="5" rx="2.5" fill="#64748B"/>
-  <rect x="39" y="78" width="22" height="5" rx="2.5" fill="#94A3B8"/>
-  <circle cx="88" cy="86" r="20" fill="#0F172A" stroke="#FFFFFF" stroke-width="3"/>
-  <path d="M88 76 L88 94 M81 83 L88 75 L95 83" fill="none" stroke="#38BDF8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Main changelog card (~104px + badge spanning 10..120 = 110px body, ~9% transparent margin) -->
+  <rect x="10" y="10" width="100" height="100" rx="24" fill="url(#cardBg)"/>
+  <rect x="12" y="12" width="96" height="96" rx="22" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2"/>
+  <!-- 3 bold high-contrast changelog rows legible even at 20px -->
+  <circle cx="31" cy="36" r="6" fill="#34D399"/>
+  <rect x="44" y="30" width="46" height="12" rx="6" fill="#FFFFFF"/>
+  <circle cx="31" cy="59" r="6" fill="#BAE6FD"/>
+  <rect x="44" y="53" width="38" height="12" rx="6" fill="#FFFFFF" fill-opacity="0.92"/>
+  <circle cx="31" cy="82" r="6" fill="#7DD3FC"/>
+  <rect x="44" y="76" width="24" height="12" rx="6" fill="#FFFFFF" fill-opacity="0.82"/>
+  <!-- Prominent version-leap badge (high contrast on both dark and light sidebars) -->
+  <circle cx="95" cy="95" r="23" fill="url(#badgeBg)" stroke="#FFFFFF" stroke-width="4.5"/>
+  <path d="M95 106 L95 85 M85 94 L95 83 L105 94" fill="none" stroke="#38BDF8" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
